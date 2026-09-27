@@ -58,7 +58,7 @@ async def is_user_verified(user_id):
 async def token_handler(client, message):
     """Handle the /token command."""
     
-    emojis = ["👍", "❤️", "🔥", "🥰", "👏", "🎉", "🤩", "⚡", "🏆"]
+    emojis = ["🌚", "❤️", "🔥", "🥰", "👏", "🎉", "🤩", "⚡", "🏆","😇","😎","😱","😈"]
     try:
         await client.send_reaction(
             chat_id=message.chat.id, 
@@ -86,9 +86,9 @@ async def token_handler(client, message):
         except Exception:
             pass 
             
-        image_url = "https://telegra.ph/file/76f4eaf6ea1b69cc110d2-338c7b87a70a7356df.jpg" 
+        image_url = "https://telegra.ph/file/cd8222cc3fa18584f94ce-127cafc2f3783a744e.jpg" 
         
-        # Help replaced by Premium Button
+        # Help replaced by Premium Button (Emojis remain standard here due to Telegram limits)
         keyboard = InlineKeyboardMarkup([
             [
                 InlineKeyboardButton("Dᴇᴠᴇʟᴏᴘᴇʀ 👨‍💻", url="https://t.me/itzishan"), 
@@ -102,8 +102,8 @@ async def token_handler(client, message):
          
         caption = (
             f"<blockquote><b><i>Yoo <a href='tg://user?id={user_id}'>{first_name}</a> !! Welcome Aboard</i></b></blockquote>\n"
-            f"<blockquote><b><i>I Can Save Posts From Channels or Groups Even When Forwarding is Disabled (Yep, I'm That Powerful 😎) </i></b>\n\n"
-            f"<b><i>For Public Channel Just Send the Link of the Post & For Private Channel Use /login First 🔑</i></b></blockquote>"
+            f"<blockquote><b><i>I Can Save Posts From Channels or Groups Even When Forwarding is Disabled (Yep, I'm That Powerful <tg-emoji emoji-id='5373141891321699086'>😎</tg-emoji>) </i></b>\n\n"
+            f"<b><i>For Public Channel Just Send the Link of the Post & For Private Channel Use /login First <tg-emoji emoji-id='5330115548900501467'>🔑</tg-emoji></i></b></blockquote>"
         )
          
         try:
@@ -152,10 +152,10 @@ async def token_handler(client, message):
                 "expires_at": datetime.utcnow() + timedelta(hours=3),
             })
             del Param[user_id]   
-            await message.reply("<b><i>✅ You have been verified successfully!</i></b> <i>Enjoy your session for next 3 hours.</i>", parse_mode=ParseMode.HTML)
+            await message.reply("<b><i><tg-emoji emoji-id='5427009714745517609'>✅</tg-emoji> You have been verified successfully!</i></b> <i>Enjoy your session for next 3 hours.</i>", parse_mode=ParseMode.HTML)
             return
         else:
-            await message.reply("<b><i>❌ Invalid or expired verification link.</i></b> <i>Please generate a new token.</i>", parse_mode=ParseMode.HTML)
+            await message.reply("<b><i><tg-emoji emoji-id='5465665476971471368'>❌</tg-emoji> Invalid or expired verification link.</i></b> <i>Please generate a new token.</i>", parse_mode=ParseMode.HTML)
             return
  
 @app.on_message(filters.command("token"))
@@ -168,7 +168,7 @@ async def smart_handler(client, message):
         return
         
     if await is_user_verified(user_id):
-        await message.reply("<b><i>✅ Your free session is already active enjoy !!</i></b>", parse_mode=ParseMode.HTML)
+        await message.reply("<b><i><tg-emoji emoji-id='5427009714745517609'>✅</tg-emoji> Your free session is already active enjoy !!</i></b>", parse_mode=ParseMode.HTML)
     else:
         param = await generate_random_param()
         Param[user_id] = param   
@@ -177,7 +177,7 @@ async def smart_handler(client, message):
  
         shortened_url = await get_shortened_url(deep_link)
         if not shortened_url:
-            await message.reply("<b><i>❌ Failed to generate the token link. Please try again.</i></b>", parse_mode=ParseMode.HTML)
+            await message.reply("<b><i><tg-emoji emoji-id='5465665476971471368'>❌</tg-emoji> Failed to generate the token link. Please try again.</i></b>", parse_mode=ParseMode.HTML)
             return
  
         button = InlineKeyboardMarkup(
@@ -214,15 +214,14 @@ async def cb_handler(client, query):
         ])
         caption = (
             f"<blockquote><b><i>Yoo <a href='tg://user?id={user_id}'>{first_name}</a> !! Welcome Aboard</i></b></blockquote>\n"
-            f"<blockquote><b><i>I Can Save Posts From Channels or Groups Even When Forwarding is Disabled (Yep, I'm That Powerful 😎) </i></b>\n\n"
-            f"<b><i>For Public Channel Just Send the Link of the Post & For Private Channel Use /login First 🔑</i></b></blockquote>"
+            f"<blockquote><b><i>I Can Save Posts From Channels or Groups Even When Forwarding is Disabled (Yep, I'm That Powerful <tg-emoji emoji-id='5373141891321699086'>😎</tg-emoji>) </i></b>\n\n"
+            f"<b><i>For Public Channel Just Send the Link of the Post & For Private Channel Use /login First <tg-emoji emoji-id='5330115548900501467'>🔑</tg-emoji></i></b></blockquote>"
         )
         await query.message.edit_caption(caption=caption, reply_markup=keyboard, parse_mode=ParseMode.HTML)
 
     elif query.data == "about":
         bot_username = client.me.username if client.me else "itzishan_bot"
         
-        # Changed right side to normal fonts but kept it italic + added bot username link
         about_caption = (
             "<blockquote><b>‣ ⁉️ 𝐌𝐘 𝐃𝐄𝐓𝐀𝐈𝐋𝐒 </b></blockquote>\n"
             f"<blockquote><b><i>• Mʏ Nᴀᴍᴇ</i></b> : <a href='https://t.me/{bot_username}'><i>Save restricted content bot</i></a>\n"
