@@ -388,12 +388,38 @@ class SmartTelegramBot:
                 targets.append((int(t), None))
         return targets if targets else [(int(target), None)]
 
+    async def _ensure_bot_knows_chats(self, chat_ids: List[int], user_client: Any = None):
+        """Force Pyrogram (app) and Telethon (gf) to cache the chat peers to prevent PEER_ID_INVALID"""
+        for cid in chat_ids:
+            try:
+                await app.get_chat(cid)
+            except Exception:
+                if user_client:
+                    try:
+                        # Send a temp message via userbot so the bot receives an update and caches the peer
+                        temp_msg = await user_client.send_message(cid, "🔄 Initializing channel...")
+                        await asyncio.sleep(1)
+                        await app.get_chat(cid)
+                        try:
+                            await app.delete_messages(cid, temp_msg.id)
+                        except Exception:
+                            await user_client.delete_messages(cid, temp_msg.id)
+                    except Exception as e:
+                        print(f"Peer sync warning for {cid}: {e}")
+            if gf:
+                try:
+                    await gf.get_entity(cid)
+                except Exception:
+                    pass
+
     async def resolve_target_chats(self, sender: int, source_chat_id: Any, source_title: str, userbot: Any = None) -> List[Tuple[int, Optional[int]]]:
         """Check last 30 days history for this source channel, else auto-create new ones"""
         # 1. Check manual target
         manual_target = self.user_chat_ids.get(sender) or self.db.get_user_data(sender, "manual_chat_id", None)
         if manual_target:
-            return self.parse_target_chats(manual_target)
+            parsed = self.parse_target_chats(manual_target)
+            await self._ensure_bot_knows_chats([x[0] for x in parsed], userbot)
+            return parsed
         
         # 2. Get default copy preference (Defaults to '1C')
         copy_pref = self.default_copy_prefs.get(sender) or self.db.get_user_data(sender, "default_copy_pref", "1C")
@@ -414,7 +440,9 @@ class SmartTelegramBot:
             created_at = datetime.fromisoformat(record["created_at"])
             # If within 30 days and count matches
             if (now - created_at) < timedelta(days=30) and record.get("pref") == f"{count}{type_char}":
-                return [(int(cid), None) for cid in record["chat_ids"]]
+                existing_ids = [int(cid) for cid in record["chat_ids"]]
+                await self._ensure_bot_knows_chats(existing_ids, userbot)
+                return [(cid, None) for cid in existing_ids]
 
         # 4. If not found or expired, create new channels/groups via userbot
         temp_client = None
@@ -448,6 +476,12 @@ class SmartTelegramBot:
                 f"⚙️ **Auto-Creating {count} {'Groups' if type_char == 'G' else 'Channels'}** for `{base_title}`..."
             )
             
+            # Resolve bot peer in userbot first so adding/promoting never fails
+            try:
+                await client_to_use.resolve_peer(bot_username)
+            except Exception:
+                pass
+            
             for i in range(1, count + 1):
                 new_title = f"{base_title} Copy {i}"
                 if type_char == 'C':
@@ -458,26 +492,61 @@ class SmartTelegramBot:
                 new_chat_id = chat.id
                 created_targets.append((new_chat_id, None))
                 
-                # Add bot and make admin
+                # Add bot and make admin with ALL permissions
                 try:
                     await client_to_use.add_chat_members(new_chat_id, bot_username)
+                    await asyncio.sleep(1) # Small delay for Telegram server sync
                     await client_to_use.promote_chat_member(
                         new_chat_id,
                         bot_username,
                         privileges=ChatPrivileges(
+                            can_manage_chat=True,
                             can_change_info=True,
-                            can_post_messages=True,
-                            can_edit_messages=True,
+                            can_post_messages=True if type_char == 'C' else False,
+                            can_edit_messages=True if type_char == 'C' else False,
                             can_delete_messages=True,
                             can_invite_users=True,
                             can_restrict_members=True,
-                            can_pin_messages=True,
-                            can_manage_chat=True,
-                            can_promote_members=False
+                            can_pin_messages=False if type_char == 'C' else True,
+                            can_promote_members=True,
+                            can_manage_video_chats=True
                         )
                     )
                 except Exception as e:
-                    print(f"Could not promote bot in {new_chat_id}: {e}")
+                    print(f"Full privilege promote failed in {new_chat_id}, trying standard privileges: {e}")
+                    try:
+                        await client_to_use.promote_chat_member(
+                            new_chat_id,
+                            bot_username,
+                            privileges=ChatPrivileges(
+                                can_manage_chat=True,
+                                can_change_info=True,
+                                can_post_messages=True,
+                                can_edit_messages=True,
+                                can_delete_messages=True,
+                                can_invite_users=True,
+                                can_restrict_members=True,
+                                can_pin_messages=True,
+                                can_promote_members=True
+                            )
+                        )
+                    except Exception as e2:
+                        print(f"Fallback promote also failed in {new_chat_id}: {e2}")
+                
+                # Sync Peer ID with Main Bot (app) & Telethon (gf) to completely prevent PEER_ID_INVALID
+                try:
+                    init_msg = await client_to_use.send_message(new_chat_id, "🔄 Initializing Channel...")
+                    await asyncio.sleep(1.5)  # Give main bot a moment to receive the update
+                    await app.get_chat(new_chat_id)  # Force Pyrogram to cache the peer
+                    if gf:
+                        try: await gf.get_entity(new_chat_id)
+                        except: pass
+                    try:
+                        await app.delete_messages(new_chat_id, init_msg.id)
+                    except Exception:
+                        await client_to_use.delete_messages(new_chat_id, init_msg.id)
+                except Exception as e:
+                    print(f"Peer cache handshake error for {new_chat_id}: {e}")
                     
             if created_targets:
                 # Save to database with current timestamp
