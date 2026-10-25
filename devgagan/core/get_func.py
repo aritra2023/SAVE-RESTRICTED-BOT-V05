@@ -28,7 +28,7 @@ import aiofiles
 import pymongo
 from pyrogram import Client
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message, ChatPrivileges
-from pyrogram.errors import ChannelBanned, ChannelInvalid, ChannelPrivate, ChatIdInvalid, ChatInvalid, RPCError
+from pyrogram.errors import ChannelBanned, ChannelInvalid, ChannelPrivate, ChatIdInvalid, ChatInvalid, RPCError, PeerIdInvalid
 from pyrogram.enums import MessageMediaType, ParseMode
 from telethon.tl.types import DocumentAttributeVideo
 from telethon import events, Button
@@ -390,16 +390,22 @@ class SmartTelegramBot:
 
     async def _ensure_bot_knows_chats(self, chat_ids: List[int], user_client: Any = None):
         """Force Pyrogram (app) and Telethon (gf) to cache the chat peers to prevent PEER_ID_INVALID"""
+        bot_info = await app.get_me()
+        bot_username = bot_info.username
         for cid in chat_ids:
             try:
                 await app.get_chat(cid)
             except Exception:
                 if user_client:
                     try:
-                        # Send a temp message via userbot so the bot receives an update and caches the peer
-                        temp_msg = await user_client.send_message(cid, "🔄 Initializing channel...")
-                        await asyncio.sleep(1)
-                        await app.get_chat(cid)
+                        # THE MASTER TRICK: Tag the bot to force Telegram to send a push update
+                        temp_msg = await user_client.send_message(cid, f"Waking up @{bot_username} ...")
+                        # Sleep heavily to allow Telegram to process the mention
+                        await asyncio.sleep(4) 
+                        try:
+                            await app.get_chat(cid)
+                        except Exception as e:
+                            print(f"Pyrogram still didn't cache {cid} after ping: {e}")
                         try:
                             await app.delete_messages(cid, temp_msg.id)
                         except Exception:
@@ -473,7 +479,7 @@ class SmartTelegramBot:
             
             status_msg = await app.send_message(
                 sender, 
-                f"⚙️ **Auto-Creating {count} {'Groups' if type_char == 'G' else 'Channels'}** for `{base_title}`..."
+                f"⚙️ **Auto-Creating {count} {'Groups' if type_char == 'G' else 'Channels'}** for `{base_title}`...\n*(Please wait, resolving Peer ID to prevent errors)*"
             )
             
             # Resolve bot peer in userbot first so adding/promoting never fails
@@ -533,14 +539,20 @@ class SmartTelegramBot:
                     except Exception as e2:
                         print(f"Fallback promote also failed in {new_chat_id}: {e2}")
                 
-                # Sync Peer ID with Main Bot (app) & Telethon (gf) to completely prevent PEER_ID_INVALID
+                # Sync Peer ID with Main Bot (app) & Telethon (gf) using the PING trick
                 try:
-                    init_msg = await client_to_use.send_message(new_chat_id, "🔄 Initializing Channel...")
-                    await asyncio.sleep(1.5)  # Give main bot a moment to receive the update
-                    await app.get_chat(new_chat_id)  # Force Pyrogram to cache the peer
+                    init_msg = await client_to_use.send_message(new_chat_id, f"Wake up @{bot_username}! (Resolving Peer ID...)")
+                    await asyncio.sleep(3)  # VERY IMPORTANT: Wait for Pyrogram to catch the update
+                    
+                    try: 
+                        await app.get_chat(new_chat_id)  # Force Pyrogram to cache the peer
+                    except Exception as catch_e:
+                        print(f"Could not force cache immediately: {catch_e}")
+                        
                     if gf:
                         try: await gf.get_entity(new_chat_id)
                         except: pass
+                        
                     try:
                         await app.delete_messages(new_chat_id, init_msg.id)
                     except Exception:
@@ -559,7 +571,7 @@ class SmartTelegramBot:
                 self.db.save_user_data(sender, "auto_channels", auto_channels_db)
                 
                 ids_str = ", ".join(chat_ids_str_list)
-                await status_msg.edit(f"✅ **Auto-Created & Saved for 30 Days:**\n`{ids_str}`\n\nForwarding started...")
+                await status_msg.edit(f"✅ **Auto-Created & Peer ID Cached:**\n`{ids_str}`\n\nForwarding started...")
                 await asyncio.sleep(2)
                 await status_msg.delete()
                 return created_targets
@@ -916,8 +928,8 @@ class SmartTelegramBot:
             else:
                 await self.upload_with_pyrogram(file_path, sender, target_chats, caption, edit_msg)
                     
-        except (ChannelBanned, ChannelInvalid, ChannelPrivate, ChatIdInvalid, ChatInvalid) as e:
-            await app.edit_message_text(sender, edit_id, "❌ Access denied. Have you joined the channel?")
+        except (ChannelBanned, ChannelInvalid, ChannelPrivate, ChatIdInvalid, ChatInvalid, PeerIdInvalid) as e:
+            await app.edit_message_text(sender, edit_id, f"❌ Access denied or Peer Invalid.\nError details: `{e}`")
         except Exception as e:
             print(f"Error in message handling: {e}")
             await app.send_message(LOG_GROUP, f"**Error:** {str(e)}")
@@ -1320,6 +1332,11 @@ async def callback_query_handler(event):
             telegram_bot.default_copy_prefs.pop(user_id, None)
             telegram_bot.user_rename_prefs.pop(str(user_id), None)
             telegram_bot.user_caption_prefs.pop(str(user_id), None)
+            
+            # Clear auto-created cache for this user
+            keys_to_del = [k for k in telegram_bot.auto_created_cache if k.startswith(f"{user_id}:")]
+            for k in keys_to_del:
+                del telegram_bot.auto_created_cache[k]
             
             # Remove thumbnail
             thumb_path = f"{user_id}.jpg"
