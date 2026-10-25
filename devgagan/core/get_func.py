@@ -25,11 +25,11 @@ from dataclasses import dataclass, field
 from contextlib import asynccontextmanager
 import aiofiles
 import pymongo
-from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message
+from pyrogram import Client
+from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message, ChatPrivileges
 from pyrogram.errors import ChannelBanned, ChannelInvalid, ChannelPrivate, ChatIdInvalid, ChatInvalid, RPCError
 from pyrogram.enums import MessageMediaType, ParseMode
-from telethon.tl.types import DocumentAttributeVideo, ChatAdminRights
-from telethon.tl.functions.channels import CreateChannelRequest, InviteToChannelRequest, EditAdminRequest
+from telethon.tl.types import DocumentAttributeVideo
 from telethon import events, Button
 from devgagan import app, sex as gf
 from devgagan.core.func import *
@@ -1163,55 +1163,67 @@ async def user_input_handler(event):
                 if count > 10:
                     await event.respond("❌ **Limit exceeded!** Max 10 allowed at once.")
                 else:
-                    await event.respond(f"⏳ Creating {count} {'Groups' if type_char == 'G' else 'Channels'}... Please wait.")
+                    # User ka saved session nikalna
+                    user_data = await odb.get_data(user_id)
+                    session_string = user_data.get("session") if user_data else None
                     
-                    created_ids = []
-                    try:
-                        bot_info = await app.get_me()
-                        bot_username = bot_info.username
+                    if not session_string:
+                        await event.respond("❌ **Session Not Found!**\nAuto-create use karne ke liye pehle bot mein `/login` karein (ya Session Add karein).")
+                    else:
+                        edit_msg = await event.respond(f"⏳ Creating {count} {'Groups' if type_char == 'G' else 'Channels'} using your account... Please wait.")
                         
-                        for i in range(1, count + 1):
-                            title = f"Copy {i}"
+                        created_ids = []
+                        # User ke session se temporary client start karna (in_memory=True taaki faltu session files na bane)
+                        user_client = Client(f"temp_user_{user_id}", session_string=session_string, api_id=API_ID, api_hash=API_HASH, in_memory=True)
+                        
+                        try:
+                            await user_client.start()
+                            bot_info = await app.get_me()
+                            bot_username = bot_info.username
                             
-                            # Create Channel or Megagroup
-                            if type_char == 'C':
-                                result = await gf(CreateChannelRequest(
-                                    title=title, about="Auto created channel", megagroup=False
-                                ))
-                            else:
-                                result = await gf(CreateChannelRequest(
-                                    title=title, about="Auto created group", megagroup=True
-                                ))
+                            for i in range(1, count + 1):
+                                title = f"Copy {i}"
                                 
-                            channel_entity = result.chats[0]
-                            new_chat_id = int(f"-100{channel_entity.id}")
-                            created_ids.append(str(new_chat_id))
-                            
-                            # Add Main Bot to channel/group
-                            try:
-                                await gf(InviteToChannelRequest(channel=channel_entity, users=[bot_username]))
-                            except Exception as e:
-                                print(f"Could not add bot to {new_chat_id}: {e}")
+                                # Channel ya Group create karna (User ke account se)
+                                if type_char == 'C':
+                                    chat = await user_client.create_channel(title, "Auto created channel")
+                                else:
+                                    chat = await user_client.create_supergroup(title, "Auto created group")
+                                    
+                                new_chat_id = chat.id
+                                created_ids.append(str(new_chat_id))
                                 
-                            # Promote Main Bot to admin
-                            try:
-                                rights = ChatAdminRights(
-                                    change_info=True, post_messages=True, edit_messages=True,
-                                    delete_messages=True, ban_users=True, invite_users=True,
-                                    pin_messages=True, add_admins=True, manage_call=True
-                                )
-                                await gf(EditAdminRequest(
-                                    channel=channel_entity, user_id=bot_username, admin_rights=rights, rank="Admin"
-                                ))
-                            except Exception as e:
-                                print(f"Could not promote bot in {new_chat_id}: {e}")
+                                # Main Bot ko usme add karna aur Admin banana
+                                try:
+                                    await user_client.add_chat_members(new_chat_id, bot_username)
+                                    await user_client.promote_chat_member(
+                                        new_chat_id, 
+                                        bot_username,
+                                        privileges=ChatPrivileges(
+                                            can_change_info=True,
+                                            can_post_messages=True,
+                                            can_edit_messages=True,
+                                            can_delete_messages=True,
+                                            can_invite_users=True,
+                                            can_restrict_members=True,
+                                            can_pin_messages=True,
+                                            can_manage_chat=True,
+                                            can_promote_members=False
+                                        )
+                                    )
+                                except Exception as e:
+                                    print(f"Could not promote bot in {new_chat_id}: {e}")
 
-                        # Save to user preferences
-                        target_str = ", ".join(created_ids)
-                        telegram_bot.user_chat_ids[user_id] = target_str
-                        await event.respond(f"✅ Successfully created {count} {'Groups' if type_char == 'G' else 'Channels'}.\n\nTarget Chat IDs updated to:\n`{target_str}`\n\nBot has been added and made Admin.")
-                    except Exception as e:
-                        await event.respond(f"❌ **Error occurred:** {e}")
+                            # Target save karna
+                            target_str = ", ".join(created_ids)
+                            telegram_bot.user_chat_ids[user_id] = target_str
+                            await edit_msg.edit(f"✅ Successfully created {count} {'Groups' if type_char == 'G' else 'Channels'} in your account.\n\nTarget Chat IDs updated to:\n`{target_str}`\n\nBot has been added and made Admin.")
+                            
+                        except Exception as e:
+                            await edit_msg.edit(f"❌ **Error occurred:** {str(e)}\n(Make sure you are logged in properly)")
+                        finally:
+                            if user_client.is_connected:
+                                await user_client.stop()
 
         elif session_type == 'setchat':
             chat_id = event.text.strip()
