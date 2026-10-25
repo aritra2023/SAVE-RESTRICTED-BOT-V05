@@ -28,7 +28,8 @@ import pymongo
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message
 from pyrogram.errors import ChannelBanned, ChannelInvalid, ChannelPrivate, ChatIdInvalid, ChatInvalid, RPCError
 from pyrogram.enums import MessageMediaType, ParseMode
-from telethon.tl.types import DocumentAttributeVideo
+from telethon.tl.types import DocumentAttributeVideo, ChatAdminRights
+from telethon.tl.functions.channels import CreateChannelRequest, InviteToChannelRequest, EditAdminRequest
 from telethon import events, Button
 from devgagan import app, sex as gf
 from devgagan.core.func import *
@@ -200,7 +201,7 @@ class ProgressManager:
         
         return (
             f"╭──────────────────╮\n"
-            f"│     **__{uploader} ⚡ Uploader__**\n"
+            f"│    **__{uploader} ⚡ Uploader__**\n"
             f"├──────────\n"
             f"│ {progress_bar}\n\n"
             f"│ **__Progress:__** {percent:.2f}%\n"
@@ -288,7 +289,7 @@ class FileOperations:
         await asyncio.to_thread(os.rename, file_path, new_path)
         return str(new_path)
     
-    async def split_large_file(self, file_path: str, app_client, sender: int, target_chat_id: int, caption: str, topic_id: Optional[int] = None):
+    async def split_large_file(self, file_path: str, app_client, sender: int, target_chats: List[Tuple[int, Optional[int]]], caption: str):
         """Split large files into smaller parts"""
         if not os.path.exists(file_path):
             await app_client.send_message(sender, "❌ File not found!")
@@ -301,6 +302,7 @@ class FileOperations:
 
         part_number = 0
         base_path = Path(file_path)
+        target_chat_id, topic_id = target_chats[0]
         
         try:
             async with aiofiles.open(file_path, mode="rb") as f:
@@ -328,6 +330,9 @@ class FileOperations:
                             progress_args=("╭──────────────╮\n│ **__Pyro Uploader__**\n├────────", edit_msg, time.time())
                         )
                         await result.copy(LOG_GROUP)
+                        for tgt_id, tgt_topic in target_chats[1:]:
+                            try: await result.copy(tgt_id, reply_to_message_id=tgt_topic)
+                            except: pass
                         await edit_msg.delete()
                     finally:
                         if os.path.exists(part_file):
@@ -366,12 +371,18 @@ class SmartTelegramBot:
         thumb_path = f'{user_id}.jpg'
         return thumb_path if os.path.exists(thumb_path) else None
     
-    def parse_target_chat(self, target: str) -> Tuple[int, Optional[int]]:
-        """Parse chat ID and topic ID from target string"""
-        if '/' in target:
-            parts = target.split('/')
-            return int(parts[0]), int(parts[1])
-        return int(target), None
+    def parse_target_chats(self, target: str) -> List[Tuple[int, Optional[int]]]:
+        """Parse chat IDs and topic IDs from target string (comma-separated)"""
+        targets = []
+        for t in str(target).split(','):
+            t = t.strip()
+            if not t: continue
+            if '/' in t:
+                parts = t.split('/')
+                targets.append((int(parts[0]), int(parts[1])))
+            else:
+                targets.append((int(t), None))
+        return targets if targets else [(int(target), None)]
     
     async def process_user_caption(self, original_caption: str, user_id: int) -> str:
         """Process caption with user preferences"""
@@ -396,10 +407,11 @@ class SmartTelegramBot:
         
         return processed if processed else None
 
-    async def upload_with_pyrogram(self, file_path: str, user_id: int, target_chat_id: int, caption: str, topic_id: Optional[int] = None, edit_msg=None):
+    async def upload_with_pyrogram(self, file_path: str, user_id: int, target_chats: List[Tuple[int, Optional[int]]], caption: str, edit_msg=None):
         """Upload using Pyrogram with proper file type detection"""
         file_type = self.media_processor.get_file_type(file_path)
         thumb_path = self.get_thumbnail_path(user_id)
+        target_chat_id, topic_id = target_chats[0]
         
         progress_args = ("╭──────────────╮\n│ **__Pyro Uploader__**\n├────────", edit_msg, time.time())
         
@@ -471,6 +483,11 @@ class SmartTelegramBot:
             
             # Copy to log group
             await result.copy(LOG_GROUP)
+            # Copy to other targets
+            for tgt_id, tgt_topic in target_chats[1:]:
+                try: await result.copy(tgt_id, reply_to_message_id=tgt_topic)
+                except: pass
+            
             return result
             
         except Exception as e:
@@ -483,7 +500,7 @@ class SmartTelegramBot:
                 except:
                     pass
 
-    async def upload_with_telethon(self, file_path: str, user_id: int, target_chat_id: int, caption: str, topic_id: Optional[int] = None, edit_msg=None):
+    async def upload_with_telethon(self, file_path: str, user_id: int, target_chats: List[Tuple[int, Optional[int]]], caption: str, edit_msg=None):
         """Upload using Telethon (SpyLib) with enhanced features"""
         try:
             if edit_msg:
@@ -491,6 +508,7 @@ class SmartTelegramBot:
             
             progress_message = await gf.send_message(user_id, "**__SpyLib ⚡ Uploading...__**")
             html_caption = await self.caption_formatter.markdown_to_html(caption)
+            target_chat_id, topic_id = target_chats[0]
             
             # Upload file using fast_upload
             uploaded = await fast_upload(
@@ -520,7 +538,7 @@ class SmartTelegramBot:
             thumb_path = self.get_thumbnail_path(user_id)
             
             # Send to target chat
-            await gf.send_file(
+            sent_msg = await gf.send_file(
                 target_chat_id,
                 uploaded,
                 caption=html_caption,
@@ -540,6 +558,19 @@ class SmartTelegramBot:
                 thumb=thumb_path
             )
             
+            # Send to remaining targets
+            for tgt_id, tgt_topic in target_chats[1:]:
+                try: 
+                    await gf.send_file(
+                        tgt_id, uploaded, caption=html_caption, 
+                        attributes=attributes, reply_to=tgt_topic, 
+                        parse_mode='html', thumb=thumb_path
+                    )
+                except: 
+                    pass
+            
+            return sent_msg
+            
         except Exception as e:
             await app.send_message(LOG_GROUP, f"**SpyLib Upload Failed:** {str(e)}")
             raise
@@ -553,7 +584,7 @@ class SmartTelegramBot:
         await edit_msg.edit('**✅ 4GB upload starting...**')
         
         target_chat_str = self.user_chat_ids.get(sender, str(sender))
-        target_chat_id, _ = self.parse_target_chat(target_chat_str)
+        target_chats = self.parse_target_chats(target_chat_str)
         
         file_type = self.media_processor.get_file_type(file_path)
         thumb_path = self.get_thumbnail_path(sender)
@@ -592,15 +623,18 @@ class SmartTelegramBot:
             if 'chk_user' in globals():
                 free_check = await chk_user(sender, sender)
 
-            if free_check == 1:
-                # Free user - send with protection
-                reply_markup = InlineKeyboardMarkup([[
-                    InlineKeyboardButton("💎 Get Premium to Forward", url="https://t.me/kingofpatal")
-                ]])
-                await app.copy_message(target_chat_id, LOG_GROUP, result.id, protect_content=True, reply_markup=reply_markup)
-            else:
-                # Premium user - send normally
-                await app.copy_message(target_chat_id, LOG_GROUP, result.id)
+            # Copy to all targets
+            for tgt_id, tgt_topic in target_chats:
+                try:
+                    if free_check == 1:
+                        reply_markup = InlineKeyboardMarkup([[
+                            InlineKeyboardButton("💎 Get Premium to Forward", url="https://t.me/kingofpatal")
+                        ]])
+                        await app.copy_message(tgt_id, LOG_GROUP, result.id, protect_content=True, reply_markup=reply_markup, reply_to_message_id=tgt_topic)
+                    else:
+                        await app.copy_message(tgt_id, LOG_GROUP, result.id, reply_to_message_id=tgt_topic)
+                except:
+                    pass
 
         except Exception as e:
             print(f"Large file upload error: {e}")
@@ -625,7 +659,8 @@ class SmartTelegramBot:
             
             # Get target chat configuration
             target_chat_str = self.user_chat_ids.get(message.chat.id, str(message.chat.id))
-            target_chat_id, topic_id = self.parse_target_chat(target_chat_str)
+            target_chats = self.parse_target_chats(target_chat_str)
+            target_chat_id, topic_id = target_chats[0]
             
             # Fetch message
             msg = await userbot.get_messages(chat_id, msg_id)
@@ -634,7 +669,7 @@ class SmartTelegramBot:
                 return
             
             # Handle special message types
-            if await self._handle_special_messages(msg, target_chat_id, topic_id, edit_id, sender):
+            if await self._handle_special_messages(msg, target_chats, edit_id, sender):
                 return
                 
             # Process media files
@@ -644,7 +679,7 @@ class SmartTelegramBot:
             filename, file_size, media_type = self.media_processor.get_media_info(msg)
             
             # Handle direct media types (voice, video_note, sticker)
-            if await self._handle_direct_media(msg, target_chat_id, topic_id, edit_id, media_type):
+            if await self._handle_direct_media(msg, target_chats, edit_id, media_type):
                 return
             
             # Download file
@@ -663,6 +698,9 @@ class SmartTelegramBot:
             if media_type == "photo":
                 result = await app.send_photo(target_chat_id, file_path, caption=caption, reply_to_message_id=topic_id)
                 await result.copy(LOG_GROUP)
+                for tgt_id, tgt_topic in target_chats[1:]:
+                    try: await result.copy(tgt_id, reply_to_message_id=tgt_topic)
+                    except: pass
                 await edit_msg.delete()
                 return
             
@@ -677,7 +715,7 @@ class SmartTelegramBot:
                 if free_check == 1 or not self.pro_client:
                     # Split file for free users or when pro client unavailable
                     await edit_msg.delete()
-                    await self.file_ops.split_large_file(file_path, app, sender, target_chat_id, caption, topic_id)
+                    await self.file_ops.split_large_file(file_path, app, sender, target_chats, caption)
                     return
                 else:
                     # Use 4GB uploader
@@ -686,9 +724,9 @@ class SmartTelegramBot:
             
             # Regular upload
             if upload_method == "Telethon" and gf:
-                await self.upload_with_telethon(file_path, sender, target_chat_id, caption, topic_id, edit_msg)
+                await self.upload_with_telethon(file_path, sender, target_chats, caption, edit_msg)
             else:
-                await self.upload_with_pyrogram(file_path, sender, target_chat_id, caption, topic_id, edit_msg)
+                await self.upload_with_pyrogram(file_path, sender, target_chats, caption, edit_msg)
                     
         except (ChannelBanned, ChannelInvalid, ChannelPrivate, ChatIdInvalid, ChatInvalid) as e:
             await app.edit_message_text(sender, edit_id, "❌ Access denied. Have you joined the channel?")
@@ -739,25 +777,30 @@ class SmartTelegramBot:
             await self._copy_public_message(app, gf, sender, chat, msg_id, edit_id)
             return None, None
 
-    async def _handle_special_messages(self, msg, target_chat_id: int, topic_id: Optional[int], edit_id: int, sender: int) -> bool:
+    async def _handle_special_messages(self, msg, target_chats: List[Tuple[int, Optional[int]]], edit_id: int, sender: int) -> bool:
         """Handle special message types that don't require downloading"""
+        target_chat_id, topic_id = target_chats[0]
+        result = None
+        
         if msg.media == MessageMediaType.WEB_PAGE_PREVIEW:
             result = await app.send_message(target_chat_id, msg.text.markdown, reply_to_message_id=topic_id)
-            await result.copy(LOG_GROUP)
-            await app.delete_messages(sender, edit_id)
-            return True
-        
-        if msg.text:
+        elif msg.text:
             result = await app.send_message(target_chat_id, msg.text.markdown, reply_to_message_id=topic_id)
+            
+        if result:
             await result.copy(LOG_GROUP)
+            for tgt_id, tgt_topic in target_chats[1:]:
+                try: await result.copy(tgt_id, reply_to_message_id=tgt_topic)
+                except: pass
             await app.delete_messages(sender, edit_id)
             return True
             
         return False
 
-    async def _handle_direct_media(self, msg, target_chat_id: int, topic_id: Optional[int], edit_id: int, media_type: str) -> bool:
+    async def _handle_direct_media(self, msg, target_chats: List[Tuple[int, Optional[int]]], edit_id: int, media_type: str) -> bool:
         """Handle media that can be sent directly without downloading"""
         result = None
+        target_chat_id, topic_id = target_chats[0]
         
         try:
             if media_type == "sticker":
@@ -769,6 +812,9 @@ class SmartTelegramBot:
             
             if result:
                 await result.copy(LOG_GROUP)
+                for tgt_id, tgt_topic in target_chats[1:]:
+                    try: await result.copy(tgt_id, reply_to_message_id=tgt_topic)
+                    except: pass
                 await app.delete_messages(msg.chat.id, edit_id)
                 return True
                 
@@ -808,7 +854,8 @@ class SmartTelegramBot:
     async def _copy_public_message(self, app_client, userbot, sender: int, chat_id: str, message_id: int, edit_id: int):
         """Handle copying from public channels/groups"""
         target_chat_str = self.user_chat_ids.get(sender, str(sender))
-        target_chat_id, topic_id = self.parse_target_chat(target_chat_str)
+        target_chats = self.parse_target_chats(target_chat_str)
+        target_chat_id, topic_id = target_chats[0]
         file_path = None
         
         try:
@@ -828,12 +875,18 @@ class SmartTelegramBot:
                 
                 if 'result' in locals():
                     await result.copy(LOG_GROUP)
+                    for tgt_id, tgt_topic in target_chats[1:]:
+                        try: await result.copy(tgt_id, reply_to_message_id=tgt_topic)
+                        except: pass
                     await app.delete_messages(sender, edit_id)
                     return
 
             elif msg.text:
                 result = await app_client.copy_message(target_chat_id, chat_id, message_id, reply_to_message_id=topic_id)
                 await result.copy(LOG_GROUP)
+                for tgt_id, tgt_topic in target_chats[1:]:
+                    try: await result.copy(tgt_id, reply_to_message_id=tgt_topic)
+                    except: pass
                 await app.delete_messages(sender, edit_id)
                 return
 
@@ -853,7 +906,10 @@ class SmartTelegramBot:
                     return
 
                 if msg.text:
-                    await app_client.send_message(target_chat_id, msg.text.markdown, reply_to_message_id=topic_id)
+                    result = await app_client.send_message(target_chat_id, msg.text.markdown, reply_to_message_id=topic_id)
+                    for tgt_id, tgt_topic in target_chats[1:]:
+                        try: await result.copy(tgt_id, reply_to_message_id=tgt_topic)
+                        except: pass
                     await edit_msg.delete()
                     return
 
@@ -868,6 +924,9 @@ class SmartTelegramBot:
 
                 if media_type == "photo":
                     result = await app_client.send_photo(target_chat_id, file_path, caption=final_caption, reply_to_message_id=topic_id)
+                    for tgt_id, tgt_topic in target_chats[1:]:
+                        try: await result.copy(tgt_id, reply_to_message_id=tgt_topic)
+                        except: pass
                 elif file_size > self.config.SIZE_LIMIT:
                     free_check = 0
                     if 'chk_user' in globals():
@@ -875,7 +934,7 @@ class SmartTelegramBot:
                     
                     if free_check == 1 or not self.pro_client:
                         await edit_msg.delete()
-                        await self.file_ops.split_large_file(file_path, app_client, sender, target_chat_id, final_caption, topic_id)
+                        await self.file_ops.split_large_file(file_path, app_client, sender, target_chats, final_caption)
                         return
                     else:
                         await self.handle_large_file_upload(file_path, sender, edit_msg, final_caption)
@@ -883,9 +942,9 @@ class SmartTelegramBot:
                 else:
                     upload_method = self.db.get_user_data(sender, "upload_method", "Pyrogram")
                     if upload_method == "Telethon":
-                        await self.upload_with_telethon(file_path, sender, target_chat_id, final_caption, topic_id, edit_msg)
+                        await self.upload_with_telethon(file_path, sender, target_chats, final_caption, edit_msg)
                     else:
-                        await self.upload_with_pyrogram(file_path, sender, target_chat_id, final_caption, topic_id, edit_msg)
+                        await self.upload_with_pyrogram(file_path, sender, target_chats, final_caption, edit_msg)
 
         except Exception as e:
             print(f"Public message copy error: {e}")
@@ -912,7 +971,7 @@ class SmartTelegramBot:
     async def send_settings_panel(self, chat_id: int, user_id: int):
         """Send enhanced settings panel"""
         buttons = [
-            [Button.inline("Set Chat ID", b'setchat'), Button.inline("Set Rename Tag", b'setrename')],
+            [Button.inline("Target Channel", b'targetchannel_menu'), Button.inline("Set Rename Tag", b'setrename')],
             [Button.inline("Caption", b'setcaption'), Button.inline("Replace Words", b'setreplacement')],
             [Button.inline("Remove Words", b'delete'), Button.inline("Reset All", b'reset')],
             [Button.inline("Session Login", b'addsession'), Button.inline("Logout", b'logout')],
@@ -949,8 +1008,24 @@ async def callback_query_handler(event):
     user_id = event.sender_id
     data = event.data
     
+    # Target channel menu logic
+    if data == b'targetchannel_menu':
+        buttons = [
+            [Button.inline("Default settings", b'default_settings')],
+            [Button.inline("Set chat id", b'setchat')]
+        ]
+        await event.edit("🎯 **Target Channel Settings**\n\nChoose an option below:", buttons=buttons)
+        
+    elif data == b'default_settings':
+        telegram_bot.user_sessions[user_id] = 'default_settings'
+        await event.respond("⚙️ **Default Settings**\n\nSend no of copies (e.g., `2G` for 2 groups, `2C` for 2 channels):")
+
+    elif data == b'setchat':
+        telegram_bot.user_sessions[user_id] = 'setchat'
+        await event.respond("💬 **Set Target Chat**\n\nSend the chat ID (or comma-separated IDs) where files should be sent:")
+
     # Upload method selection
-    if data == b'uploadmethod':
+    elif data == b'uploadmethod':
         current_method = telegram_bot.db.get_user_data(user_id, "upload_method", "Pyrogram")
         pyro_check = " ✅" if current_method == "Pyrogram" else ""
         tele_check = " ✅" if current_method == "Telethon" else ""
@@ -987,10 +1062,6 @@ async def callback_query_handler(event):
         await event.respond("🔑 **Session Login**\n\nSend your Pyrogram V2 session string:")
 
     # Settings configuration
-    elif data == b'setchat':
-        telegram_bot.user_sessions[user_id] = 'setchat'
-        await event.respond("💬 **Set Target Chat**\n\nSend the chat ID where files should be sent:")
-
     elif data == b'setrename':
         telegram_bot.user_sessions[user_id] = 'setrename'
         await event.respond("🏷 **Set Rename Tag**\n\nSend the tag to append to filenames:")
@@ -1081,13 +1152,71 @@ async def user_input_handler(event):
     if user_id in telegram_bot.user_sessions:
         session_type = telegram_bot.user_sessions[user_id]
         
-        if session_type == 'setchat':
-            try:
-                chat_id = event.text.strip()
-                telegram_bot.user_chat_ids[user_id] = chat_id
-                await event.respond(f"✅ Target chat set to: `{chat_id}`")
-            except ValueError:
-                await event.respond("❌ Invalid chat ID format!")
+        if session_type == 'default_settings':
+            match = re.match(r"^(\d+)([GCgc])$", event.text.strip())
+            if not match:
+                await event.respond("❌ **Invalid format!**\n\nUse something like `2G` or `2C`.")
+            else:
+                count = int(match.group(1))
+                type_char = match.group(2).upper()
+                
+                if count > 10:
+                    await event.respond("❌ **Limit exceeded!** Max 10 allowed at once.")
+                else:
+                    await event.respond(f"⏳ Creating {count} {'Groups' if type_char == 'G' else 'Channels'}... Please wait.")
+                    
+                    created_ids = []
+                    try:
+                        bot_info = await app.get_me()
+                        bot_username = bot_info.username
+                        
+                        for i in range(1, count + 1):
+                            title = f"Copy {i}"
+                            
+                            # Create Channel or Megagroup
+                            if type_char == 'C':
+                                result = await gf(CreateChannelRequest(
+                                    title=title, about="Auto created channel", megagroup=False
+                                ))
+                            else:
+                                result = await gf(CreateChannelRequest(
+                                    title=title, about="Auto created group", megagroup=True
+                                ))
+                                
+                            channel_entity = result.chats[0]
+                            new_chat_id = int(f"-100{channel_entity.id}")
+                            created_ids.append(str(new_chat_id))
+                            
+                            # Add Main Bot to channel/group
+                            try:
+                                await gf(InviteToChannelRequest(channel=channel_entity, users=[bot_username]))
+                            except Exception as e:
+                                print(f"Could not add bot to {new_chat_id}: {e}")
+                                
+                            # Promote Main Bot to admin
+                            try:
+                                rights = ChatAdminRights(
+                                    change_info=True, post_messages=True, edit_messages=True,
+                                    delete_messages=True, ban_users=True, invite_users=True,
+                                    pin_messages=True, add_admins=True, manage_call=True
+                                )
+                                await gf(EditAdminRequest(
+                                    channel=channel_entity, user_id=bot_username, admin_rights=rights, rank="Admin"
+                                ))
+                            except Exception as e:
+                                print(f"Could not promote bot in {new_chat_id}: {e}")
+
+                        # Save to user preferences
+                        target_str = ", ".join(created_ids)
+                        telegram_bot.user_chat_ids[user_id] = target_str
+                        await event.respond(f"✅ Successfully created {count} {'Groups' if type_char == 'G' else 'Channels'}.\n\nTarget Chat IDs updated to:\n`{target_str}`\n\nBot has been added and made Admin.")
+                    except Exception as e:
+                        await event.respond(f"❌ **Error occurred:** {e}")
+
+        elif session_type == 'setchat':
+            chat_id = event.text.strip()
+            telegram_bot.user_chat_ids[user_id] = chat_id
+            await event.respond(f"✅ Target chat set to:\n`{chat_id}`")
                 
         elif session_type == 'setrename':
             rename_tag = event.text.strip()
@@ -1130,7 +1259,8 @@ async def user_input_handler(event):
             await event.respond(f"✅ Words added to delete list:\n**{', '.join(words_to_delete)}**")
                
         # Clear session after handling
-        del telegram_bot.user_sessions[user_id]
+        if user_id in telegram_bot.user_sessions:
+            del telegram_bot.user_sessions[user_id]
 
 @gf.on(events.NewMessage(incoming=True, pattern='/lock'))
 async def lock_channel_handler(event):
