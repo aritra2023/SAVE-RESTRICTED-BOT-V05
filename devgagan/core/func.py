@@ -36,7 +36,7 @@ async def gen_link(app,chat_id):
 
 async def subscribe(app, message):
     # Dono force channels yahan add kar diye gaye hain
-    update_channels = [-1004443016082, -1004298619601]
+    update_channels = [-1004445788560, -1003974885213]
     
     # Links dynamically export honge
     links = []
@@ -46,7 +46,7 @@ async def subscribe(app, message):
             links.append(link)
         except Exception:
             # Agar bot admin nahi hai toh fail-safe link
-            links.append("https://t.me/itzishan")
+            links.append("https://t.me/aritramahatma01")
 
     not_joined = False
     
