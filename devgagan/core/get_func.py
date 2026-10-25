@@ -23,6 +23,7 @@ from functools import lru_cache, wraps
 from collections import defaultdict
 from dataclasses import dataclass, field
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 import aiofiles
 import pymongo
 from pyrogram import Client
@@ -131,7 +132,9 @@ class DatabaseManager:
                 {"$unset": {
                     "delete_words": "", "replacement_words": "", 
                     "watermark_text": "", "duration_limit": "",
-                    "custom_caption": "", "rename_tag": ""
+                    "custom_caption": "", "rename_tag": "",
+                    "default_copy_pref": "", "manual_chat_id": "",
+                    "auto_channels": ""
                 }}
             )
             self.clear_user_cache(user_id)
@@ -359,6 +362,7 @@ class SmartTelegramBot:
         self.user_sessions: Dict[int, str] = {}
         self.pending_photos: Set[int] = set()
         self.user_chat_ids: Dict[int, str] = {}
+        self.default_copy_prefs: Dict[int, str] = {}
         self.user_rename_prefs: Dict[str, str] = {}
         self.user_caption_prefs: Dict[str, str] = {}
         
@@ -383,6 +387,124 @@ class SmartTelegramBot:
             else:
                 targets.append((int(t), None))
         return targets if targets else [(int(target), None)]
+
+    async def resolve_target_chats(self, sender: int, source_chat_id: Any, source_title: str, userbot: Any = None) -> List[Tuple[int, Optional[int]]]:
+        """Check last 30 days history for this source channel, else auto-create new ones"""
+        # 1. Check manual target
+        manual_target = self.user_chat_ids.get(sender) or self.db.get_user_data(sender, "manual_chat_id", None)
+        if manual_target:
+            return self.parse_target_chats(manual_target)
+        
+        # 2. Get default copy preference (Defaults to '1C')
+        copy_pref = self.default_copy_prefs.get(sender) or self.db.get_user_data(sender, "default_copy_pref", "1C")
+        match = re.match(r"^(\d+)([GCgc])$", str(copy_pref).strip())
+        if not match:
+            count, type_char = 1, 'C'
+        else:
+            count = min(int(match.group(1)), 10)
+            type_char = match.group(2).upper()
+            
+        # 3. Check Database for existing channels created within last 30 days for this source channel
+        auto_channels_db = self.db.get_user_data(sender, "auto_channels", {})
+        source_key = str(source_chat_id)
+        
+        now = datetime.utcnow()
+        if source_key in auto_channels_db:
+            record = auto_channels_db[source_key]
+            created_at = datetime.fromisoformat(record["created_at"])
+            # If within 30 days and count matches
+            if (now - created_at) < timedelta(days=30) and record.get("pref") == f"{count}{type_char}":
+                return [(int(cid), None) for cid in record["chat_ids"]]
+
+        # 4. If not found or expired, create new channels/groups via userbot
+        temp_client = None
+        client_to_use = None
+        
+        if userbot and hasattr(userbot, "create_channel"):
+            client_to_use = userbot
+        else:
+            user_data = await odb.get_data(sender)
+            session_string = user_data.get("session") if user_data else None
+            if session_string:
+                temp_client = Client(f"auto_create_{sender}", session_string=session_string, api_id=API_ID, api_hash=API_HASH, in_memory=True)
+                try:
+                    await temp_client.start()
+                    client_to_use = temp_client
+                except Exception as e:
+                    print(f"Temp client start error: {e}")
+                    
+        if not client_to_use:
+            return [(sender, None)]
+            
+        created_targets = []
+        status_msg = None
+        try:
+            bot_info = await app.get_me()
+            bot_username = bot_info.username
+            base_title = source_title.strip() if source_title else "Channel"
+            
+            status_msg = await app.send_message(
+                sender, 
+                f"⚙️ **Auto-Creating {count} {'Groups' if type_char == 'G' else 'Channels'}** for `{base_title}`..."
+            )
+            
+            for i in range(1, count + 1):
+                new_title = f"{base_title} Copy {i}"
+                if type_char == 'C':
+                    chat = await client_to_use.create_channel(new_title, f"Auto copied from {base_title}")
+                else:
+                    chat = await client_to_use.create_supergroup(new_title, f"Auto copied from {base_title}")
+                    
+                new_chat_id = chat.id
+                created_targets.append((new_chat_id, None))
+                
+                # Add bot and make admin
+                try:
+                    await client_to_use.add_chat_members(new_chat_id, bot_username)
+                    await client_to_use.promote_chat_member(
+                        new_chat_id,
+                        bot_username,
+                        privileges=ChatPrivileges(
+                            can_change_info=True,
+                            can_post_messages=True,
+                            can_edit_messages=True,
+                            can_delete_messages=True,
+                            can_invite_users=True,
+                            can_restrict_members=True,
+                            can_pin_messages=True,
+                            can_manage_chat=True,
+                            can_promote_members=False
+                        )
+                    )
+                except Exception as e:
+                    print(f"Could not promote bot in {new_chat_id}: {e}")
+                    
+            if created_targets:
+                # Save to database with current timestamp
+                chat_ids_str_list = [str(x[0]) for x in created_targets]
+                auto_channels_db[source_key] = {
+                    "chat_ids": chat_ids_str_list,
+                    "created_at": now.isoformat(),
+                    "pref": f"{count}{type_char}"
+                }
+                self.db.save_user_data(sender, "auto_channels", auto_channels_db)
+                
+                ids_str = ", ".join(chat_ids_str_list)
+                await status_msg.edit(f"✅ **Auto-Created & Saved for 30 Days:**\n`{ids_str}`\n\nForwarding started...")
+                await asyncio.sleep(2)
+                await status_msg.delete()
+                return created_targets
+                
+        except Exception as e:
+            print(f"Auto create error: {e}")
+            if status_msg:
+                try: await status_msg.edit(f"❌ **Auto-Create Failed:** {e}\nSending files to DM instead.")
+                except: pass
+        finally:
+            if temp_client and temp_client.is_connected:
+                await temp_client.stop()
+                
+        return [(sender, None)]
     
     async def process_user_caption(self, original_caption: str, user_id: int) -> str:
         """Process caption with user preferences"""
@@ -575,16 +697,13 @@ class SmartTelegramBot:
             await app.send_message(LOG_GROUP, f"**SpyLib Upload Failed:** {str(e)}")
             raise
 
-    async def handle_large_file_upload(self, file_path: str, sender: int, edit_msg, caption: str):
+    async def handle_large_file_upload(self, file_path: str, sender: int, edit_msg, caption: str, target_chats: List[Tuple[int, Optional[int]]]):
         """Handle files larger than 2GB using pro client"""
         if not self.pro_client:
             await edit_msg.edit('**❌ 4GB upload not available - Pro client not configured**')
             return
 
         await edit_msg.edit('**✅ 4GB upload starting...**')
-        
-        target_chat_str = self.user_chat_ids.get(sender, str(sender))
-        target_chats = self.parse_target_chats(target_chat_str)
         
         file_type = self.media_processor.get_file_type(file_path)
         thumb_path = self.get_thumbnail_path(sender)
@@ -657,16 +776,16 @@ class SmartTelegramBot:
             if not chat_id:
                 return
             
-            # Get target chat configuration
-            target_chat_str = self.user_chat_ids.get(message.chat.id, str(message.chat.id))
-            target_chats = self.parse_target_chats(target_chat_str)
-            target_chat_id, topic_id = target_chats[0]
-            
             # Fetch message
             msg = await userbot.get_messages(chat_id, msg_id)
             if not msg or msg.service or msg.empty:
                 await app.delete_messages(sender, edit_id)
                 return
+            
+            # Resolve Target Chats (Checks last 30 days history, else auto-creates)
+            source_title = getattr(msg.chat, "title", None) or getattr(msg.chat, "first_name", None) or "Channel"
+            target_chats = await self.resolve_target_chats(sender, chat_id, source_title, userbot)
+            target_chat_id, topic_id = target_chats[0]
             
             # Handle special message types
             if await self._handle_special_messages(msg, target_chats, edit_id, sender):
@@ -719,7 +838,7 @@ class SmartTelegramBot:
                     return
                 else:
                     # Use 4GB uploader
-                    await self.handle_large_file_upload(file_path, sender, edit_msg, caption)
+                    await self.handle_large_file_upload(file_path, sender, edit_msg, caption, target_chats)
                     return
             
             # Regular upload
@@ -773,7 +892,7 @@ class SmartTelegramBot:
             # Handle public links
             await app.edit_message_text(sender, edit_id, "🔗 Public link detected...")
             chat = msg_link.split("t.me/")[1].split("/")[0]
-            msg_id = int(msg_link.split("/")[-1])
+            msg_id = int(msg_link.split("/")[-1]) + offset
             await self._copy_public_message(app, gf, sender, chat, msg_id, edit_id)
             return None, None
 
@@ -853,27 +972,38 @@ class SmartTelegramBot:
 
     async def _copy_public_message(self, app_client, userbot, sender: int, chat_id: str, message_id: int, edit_id: int):
         """Handle copying from public channels/groups"""
-        target_chat_str = self.user_chat_ids.get(sender, str(sender))
-        target_chats = self.parse_target_chats(target_chat_str)
-        target_chat_id, topic_id = target_chats[0]
         file_path = None
         
         try:
             # Try direct copy first
             msg = await app_client.get_messages(chat_id, message_id)
             custom_caption = self.user_caption_prefs.get(str(sender), "")
-            final_caption = await self._format_caption_with_custom(msg.caption or '', sender, custom_caption)
+            
+            if msg and not msg.empty:
+                source_title = getattr(msg.chat, "title", None) or chat_id
+                target_chats = await self.resolve_target_chats(sender, msg.chat.id if msg.chat else chat_id, source_title, userbot)
+                target_chat_id, topic_id = target_chats[0]
+                final_caption = await self._format_caption_with_custom(msg.caption or '', sender, custom_caption)
 
-            if msg.media and not msg.document and not msg.video:
-                # For photos and other simple media
-                if msg.photo:
-                    result = await app_client.send_photo(target_chat_id, msg.photo.file_id, caption=final_caption, reply_to_message_id=topic_id)
-                elif msg.video:
-                    result = await app_client.send_video(target_chat_id, msg.video.file_id, caption=final_caption, reply_to_message_id=topic_id)
-                elif msg.document:
-                    result = await app_client.send_document(target_chat_id, msg.document.file_id, caption=final_caption, reply_to_message_id=topic_id)
-                
-                if 'result' in locals():
+                if msg.media and not msg.document and not msg.video:
+                    # For photos and other simple media
+                    if msg.photo:
+                        result = await app_client.send_photo(target_chat_id, msg.photo.file_id, caption=final_caption, reply_to_message_id=topic_id)
+                    elif msg.video:
+                        result = await app_client.send_video(target_chat_id, msg.video.file_id, caption=final_caption, reply_to_message_id=topic_id)
+                    elif msg.document:
+                        result = await app_client.send_document(target_chat_id, msg.document.file_id, caption=final_caption, reply_to_message_id=topic_id)
+                    
+                    if 'result' in locals():
+                        await result.copy(LOG_GROUP)
+                        for tgt_id, tgt_topic in target_chats[1:]:
+                            try: await result.copy(tgt_id, reply_to_message_id=tgt_topic)
+                            except: pass
+                        await app.delete_messages(sender, edit_id)
+                        return
+
+                elif msg.text:
+                    result = await app_client.copy_message(target_chat_id, chat_id, message_id, reply_to_message_id=topic_id)
                     await result.copy(LOG_GROUP)
                     for tgt_id, tgt_topic in target_chats[1:]:
                         try: await result.copy(tgt_id, reply_to_message_id=tgt_topic)
@@ -881,16 +1011,7 @@ class SmartTelegramBot:
                     await app.delete_messages(sender, edit_id)
                     return
 
-            elif msg.text:
-                result = await app_client.copy_message(target_chat_id, chat_id, message_id, reply_to_message_id=topic_id)
-                await result.copy(LOG_GROUP)
-                for tgt_id, tgt_topic in target_chats[1:]:
-                    try: await result.copy(tgt_id, reply_to_message_id=tgt_topic)
-                    except: pass
-                await app.delete_messages(sender, edit_id)
-                return
-
-            # If direct copy failed, try with userbot
+            # If direct copy failed or restricted, try with userbot
             if userbot:
                 edit_msg = await app.edit_message_text(sender, edit_id, "🔄 Trying alternative method...")
                 try:
@@ -898,8 +1019,14 @@ class SmartTelegramBot:
                 except:
                     pass
                 
-                chat_id = (await userbot.get_chat(f"@{chat_id}")).id
-                msg = await userbot.get_messages(chat_id, message_id)
+                chat_obj = await userbot.get_chat(f"@{chat_id}")
+                real_chat_id = chat_obj.id
+                source_title = getattr(chat_obj, "title", None) or chat_id
+                
+                target_chats = await self.resolve_target_chats(sender, real_chat_id, source_title, userbot)
+                target_chat_id, topic_id = target_chats[0]
+                
+                msg = await userbot.get_messages(real_chat_id, message_id)
 
                 if not msg or msg.service or msg.empty:
                     await edit_msg.edit("❌ Message not found or inaccessible")
@@ -927,17 +1054,18 @@ class SmartTelegramBot:
                     for tgt_id, tgt_topic in target_chats[1:]:
                         try: await result.copy(tgt_id, reply_to_message_id=tgt_topic)
                         except: pass
+                    await edit_msg.delete()
                 elif file_size > self.config.SIZE_LIMIT:
                     free_check = 0
                     if 'chk_user' in globals():
-                        free_check = await chk_user(chat_id, sender)
+                        free_check = await chk_user(real_chat_id, sender)
                     
                     if free_check == 1 or not self.pro_client:
                         await edit_msg.delete()
                         await self.file_ops.split_large_file(file_path, app_client, sender, target_chats, final_caption)
                         return
                     else:
-                        await self.handle_large_file_upload(file_path, sender, edit_msg, final_caption)
+                        await self.handle_large_file_upload(file_path, sender, edit_msg, final_caption, target_chats)
                         return
                 else:
                     upload_method = self.db.get_user_data(sender, "upload_method", "Pyrogram")
@@ -1010,15 +1138,24 @@ async def callback_query_handler(event):
     
     # Target channel menu logic
     if data == b'targetchannel_menu':
+        current_def = telegram_bot.default_copy_prefs.get(user_id) or telegram_bot.db.get_user_data(user_id, "default_copy_pref", "1C")
+        manual_chat = telegram_bot.user_chat_ids.get(user_id) or telegram_bot.db.get_user_data(user_id, "manual_chat_id", None)
+        status_txt = f"Manual Chat ID (`{manual_chat}`)" if manual_chat else f"Auto-Create (`{current_def}`)"
+        
         buttons = [
-            [Button.inline("Default settings", b'default_settings')],
+            [Button.inline(f"Default settings ({current_def})", b'default_settings')],
             [Button.inline("Set chat id", b'setchat')]
         ]
-        await event.edit("🎯 **Target Channel Settings**\n\nChoose an option below:", buttons=buttons)
+        await event.edit(f"🎯 **Target Channel Settings**\n\n**Current Mode:** {status_txt}\n\nChoose an option below:", buttons=buttons)
         
     elif data == b'default_settings':
+        current_def = telegram_bot.default_copy_prefs.get(user_id) or telegram_bot.db.get_user_data(user_id, "default_copy_pref", "1C")
         telegram_bot.user_sessions[user_id] = 'default_settings'
-        await event.respond("⚙️ **Default Settings**\n\nSend no of copies (e.g., `2G` for 2 groups, `2C` for 2 channels):")
+        await event.respond(
+            f"⚙️ **Default Settings (Current: `{current_def}`)**\n\n"
+            "Send no of copies (e.g., `2G` for 2 groups, `2C` for 2 channels).\n"
+            "*(Note: Channels/Groups will be auto-created with the source channel's name when you forward a link)*:"
+        )
 
     elif data == b'setchat':
         telegram_bot.user_sessions[user_id] = 'setchat'
@@ -1111,6 +1248,7 @@ async def callback_query_handler(event):
         try:
             success = telegram_bot.db.reset_user_data(user_id)
             telegram_bot.user_chat_ids.pop(user_id, None)
+            telegram_bot.default_copy_prefs.pop(user_id, None)
             telegram_bot.user_rename_prefs.pop(str(user_id), None)
             telegram_bot.user_caption_prefs.pop(str(user_id), None)
             
@@ -1120,7 +1258,7 @@ async def callback_query_handler(event):
                 os.remove(thumb_path)
             
             if success:
-                await event.respond("✅ All settings reset successfully!\n\nUse /logout to remove session.")
+                await event.respond("✅ All settings reset successfully (Reverted to default `1C` mode)!\n\nUse /logout to remove session.")
             else:
                 await event.respond("❌ Error occurred while resetting settings.")
         except Exception as e:
@@ -1160,75 +1298,27 @@ async def user_input_handler(event):
                 count = int(match.group(1))
                 type_char = match.group(2).upper()
                 
-                if count > 10:
-                    await event.respond("❌ **Limit exceeded!** Max 10 allowed at once.")
+                if count > 10 or count < 1:
+                    await event.respond("❌ **Limit exceeded!** Choose between 1 and 10.")
                 else:
-                    # User ka saved session nikalna
-                    user_data = await odb.get_data(user_id)
-                    session_string = user_data.get("session") if user_data else None
+                    pref_str = f"{count}{type_char}"
+                    telegram_bot.default_copy_prefs[user_id] = pref_str
+                    telegram_bot.db.save_user_data(user_id, "default_copy_pref", pref_str)
                     
-                    if not session_string:
-                        await event.respond("❌ **Session Not Found!**\nAuto-create use karne ke liye pehle bot mein `/login` karein (ya Session Add karein).")
-                    else:
-                        edit_msg = await event.respond(f"⏳ Creating {count} {'Groups' if type_char == 'G' else 'Channels'} using your account... Please wait.")
-                        
-                        created_ids = []
-                        # User ke session se temporary client start karna (in_memory=True taaki faltu session files na bane)
-                        user_client = Client(f"temp_user_{user_id}", session_string=session_string, api_id=API_ID, api_hash=API_HASH, in_memory=True)
-                        
-                        try:
-                            await user_client.start()
-                            bot_info = await app.get_me()
-                            bot_username = bot_info.username
-                            
-                            for i in range(1, count + 1):
-                                title = f"Copy {i}"
-                                
-                                # Channel ya Group create karna (User ke account se)
-                                if type_char == 'C':
-                                    chat = await user_client.create_channel(title, "Auto created channel")
-                                else:
-                                    chat = await user_client.create_supergroup(title, "Auto created group")
-                                    
-                                new_chat_id = chat.id
-                                created_ids.append(str(new_chat_id))
-                                
-                                # Main Bot ko usme add karna aur Admin banana
-                                try:
-                                    await user_client.add_chat_members(new_chat_id, bot_username)
-                                    await user_client.promote_chat_member(
-                                        new_chat_id, 
-                                        bot_username,
-                                        privileges=ChatPrivileges(
-                                            can_change_info=True,
-                                            can_post_messages=True,
-                                            can_edit_messages=True,
-                                            can_delete_messages=True,
-                                            can_invite_users=True,
-                                            can_restrict_members=True,
-                                            can_pin_messages=True,
-                                            can_manage_chat=True,
-                                            can_promote_members=False
-                                        )
-                                    )
-                                except Exception as e:
-                                    print(f"Could not promote bot in {new_chat_id}: {e}")
-
-                            # Target save karna
-                            target_str = ", ".join(created_ids)
-                            telegram_bot.user_chat_ids[user_id] = target_str
-                            await edit_msg.edit(f"✅ Successfully created {count} {'Groups' if type_char == 'G' else 'Channels'} in your account.\n\nTarget Chat IDs updated to:\n`{target_str}`\n\nBot has been added and made Admin.")
-                            
-                        except Exception as e:
-                            await edit_msg.edit(f"❌ **Error occurred:** {str(e)}\n(Make sure you are logged in properly)")
-                        finally:
-                            if user_client.is_connected:
-                                await user_client.stop()
+                    # Clear manual chat ID so auto-create mode activates
+                    telegram_bot.user_chat_ids.pop(user_id, None)
+                    telegram_bot.db.save_user_data(user_id, "manual_chat_id", None)
+                    
+                    await event.respond(
+                        f"✅ **Default setting saved as `{pref_str}`!**\n\n"
+                        f"Now whenever you forward/send a link from any channel, the bot will automatically check if a channel was created in the last 30 days. If not, it will create **{count} {'Group(s)' if type_char == 'G' else 'Channel(s)'}** named `<Channel Name> Copy 1, 2...` and upload there!"
+                    )
 
         elif session_type == 'setchat':
             chat_id = event.text.strip()
             telegram_bot.user_chat_ids[user_id] = chat_id
-            await event.respond(f"✅ Target chat set to:\n`{chat_id}`")
+            telegram_bot.db.save_user_data(user_id, "manual_chat_id", chat_id)
+            await event.respond(f"✅ Target chat manually set to:\n`{chat_id}`\n\n*(Auto-create disabled. Use Reset All or Default settings to re-enable auto-create)*")
                 
         elif session_type == 'setrename':
             rename_tag = event.text.strip()
@@ -1276,7 +1366,7 @@ async def user_input_handler(event):
 
 @gf.on(events.NewMessage(incoming=True, pattern='/lock'))
 async def lock_channel_handler(event):
-    """Handle channel locking command (owner only)"""
+    """Channel locking command for owner"""
     if event.sender_id not in OWNER_ID:
         await event.respond("❌ You are not authorized to use this command.")
         return
@@ -1294,9 +1384,9 @@ async def lock_channel_handler(event):
     except Exception as e:
         await event.respond(f"❌ Error: {str(e)}")
 
-# Main message handler function (integration point with existing get_msg function)
+# Main message handler function
 async def get_msg(userbot, sender, edit_id, msg_link, i, message):
-    """Main integration function - enhanced version of original get_msg"""
+    """Main integration function"""
     await telegram_bot.handle_message_download(userbot, sender, edit_id, msg_link, i, message)
 
 print("✅ Smart Telegram Bot initialized successfully!")
