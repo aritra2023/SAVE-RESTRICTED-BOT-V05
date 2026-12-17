@@ -15,7 +15,7 @@ YTUB_COOKIES = """
 
 API_ID = int(getenv("API_ID", "35297955"))
 API_HASH = getenv("API_HASH", "13c64b0de59ba856cc95207e6297ff50")
-BOT_TOKEN = getenv("BOT_TOKEN", "8948048531:AAHtFr25b_Q6u0eYonSCZv5YgK-TtldXTW0")
+BOT_TOKEN = getenv("BOT_TOKEN", "9004372234:AAGdfUuMP5bv03N7xgHVOcEM8NL4uQE3Axo")
 OWNER_ID = list(map(int, getenv("OWNER_ID", "8241654886").split()))
 MONGO_DB = getenv("MONGO_DB", "mongodb+srv://filestorebot:filestorebot@filestorebot.4y0pzna.mongodb.net/?appName=filestorebot")
 LOG_GROUP = getenv("LOG_GROUP", "-1004454136993")
