@@ -36,7 +36,7 @@ async def gen_link(app,chat_id):
 
 async def subscribe(app, message):
     # Dono force channels yahan add kar diye gaye hain
-    update_channels = [-1004445788560, -1003974885213]
+    update_channels = [-1005849539976, -1005857022766]
     
     # Links dynamically export honge
     links = []
