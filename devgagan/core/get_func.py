@@ -476,6 +476,7 @@ class SmartTelegramBot:
             bot_info = await app.get_me()
             bot_username = bot_info.username
             base_title = source_title.strip() if source_title else "Channel"
+            admin_ids = self.db.get_user_data(sender, "admin_ids", [])
             
             status_msg = await app.send_message(
                 sender, 
@@ -538,6 +539,55 @@ class SmartTelegramBot:
                         )
                     except Exception as e2:
                         print(f"Fallback promote also failed in {new_chat_id}: {e2}")
+
+                # Add and promote saved custom admins with ALL permissions
+                for admin_id in admin_ids:
+                    try:
+                        try:
+                            await client_to_use.resolve_peer(admin_id)
+                        except Exception:
+                            pass
+                        try:
+                            await client_to_use.add_chat_members(new_chat_id, admin_id)
+                            await asyncio.sleep(1)
+                        except Exception as add_e:
+                            print(f"Add admin {admin_id} note in {new_chat_id}: {add_e}")
+                        try:
+                            await client_to_use.promote_chat_member(
+                                new_chat_id,
+                                admin_id,
+                                privileges=ChatPrivileges(
+                                    can_manage_chat=True,
+                                    can_change_info=True,
+                                    can_post_messages=True if type_char == 'C' else False,
+                                    can_edit_messages=True if type_char == 'C' else False,
+                                    can_delete_messages=True,
+                                    can_invite_users=True,
+                                    can_restrict_members=True,
+                                    can_pin_messages=False if type_char == 'C' else True,
+                                    can_promote_members=True,
+                                    can_manage_video_chats=True
+                                )
+                            )
+                        except Exception as e:
+                            print(f"Full privilege promote failed for admin {admin_id} in {new_chat_id}, trying standard privileges: {e}")
+                            await client_to_use.promote_chat_member(
+                                new_chat_id,
+                                admin_id,
+                                privileges=ChatPrivileges(
+                                    can_manage_chat=True,
+                                    can_change_info=True,
+                                    can_post_messages=True,
+                                    can_edit_messages=True,
+                                    can_delete_messages=True,
+                                    can_invite_users=True,
+                                    can_restrict_members=True,
+                                    can_pin_messages=True,
+                                    can_promote_members=True
+                                )
+                            )
+                    except Exception as admin_e:
+                        print(f"Failed to promote admin {admin_id} in {new_chat_id}: {admin_e}")
                 
                 # Sync Peer ID with Main Bot (app) & Telethon (gf) using the PING trick
                 try:
@@ -1186,7 +1236,7 @@ class SmartTelegramBot:
             [Button.inline("Session Login", b'addsession'), Button.inline("Logout", b'logout')],
             [Button.inline("Set Thumbnail", b'setthumb'), Button.inline("Remove Thumbnail", b'remthumb')],
             [Button.inline("PDF Watermark", b'pdfwt'), Button.inline("Video Watermark", b'watermark')],
-            [Button.inline("Upload Method", b'uploadmethod')],
+            [Button.inline("Upload Method", b'uploadmethod'), Button.inline("Set Admins", b'setadmins')],
             [Button.url("Report Issues", "https://t.me/team_spy_pro")]
         ]
         
@@ -1241,6 +1291,17 @@ async def callback_query_handler(event):
     elif data == b'setchat':
         telegram_bot.user_sessions[user_id] = 'setchat'
         await event.respond("💬 **Set Target Chat**\n\nSend the chat ID (or comma-separated IDs) where files should be sent:")
+
+    elif data == b'setadmins':
+        current_admins = telegram_bot.db.get_user_data(user_id, "admin_ids", [])
+        current_str = ", ".join(str(a) for a in current_admins) if current_admins else "None"
+        telegram_bot.user_sessions[user_id] = 'setadmins'
+        await event.respond(
+            f"👑 **Set Admins (Current: `{current_str}`)**\n\n"
+            "Send the user ID(s) or @username(s) separated by comma or space to add as admin with all permissions when auto-creating channels/groups.\n"
+            "Example: `123456789, 987654321`\n\n"
+            "*(Send `clear` to remove all saved admins)*:"
+        )
 
     # Upload method selection
     elif data == b'uploadmethod':
@@ -1405,6 +1466,26 @@ async def user_input_handler(event):
             telegram_bot.user_chat_ids[user_id] = chat_id
             telegram_bot.db.save_user_data(user_id, "manual_chat_id", chat_id)
             await event.respond(f"✅ Target chat manually set to:\n`{chat_id}`\n\n*(Auto-create disabled. Use Reset All or Default settings to re-enable auto-create)*")
+
+        elif session_type == 'setadmins':
+            raw_text = event.text.strip()
+            if raw_text.lower() == 'clear':
+                telegram_bot.db.save_user_data(user_id, "admin_ids", [])
+                await event.respond("✅ All saved admins cleared!")
+            else:
+                tokens = [t.strip() for t in re.split(r'[,\s]+', raw_text) if t.strip()]
+                admin_list = []
+                for token in tokens:
+                    if token.isdigit():
+                        admin_list.append(int(token))
+                    else:
+                        admin_list.append(token.lstrip('@'))
+                if admin_list:
+                    telegram_bot.db.save_user_data(user_id, "admin_ids", admin_list)
+                    saved_str = ", ".join(str(a) for a in admin_list)
+                    await event.respond(f"✅ Admins saved:\n`{saved_str}`\n\nThey will be added and promoted with all permissions in newly auto-created channels/groups.")
+                else:
+                    await event.respond("❌ Invalid input! Send valid user ID(s) or @username(s).")
                 
         elif session_type == 'setrename':
             rename_tag = event.text.strip()
