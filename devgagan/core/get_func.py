@@ -29,7 +29,7 @@ import aiofiles
 import pymongo
 from pyrogram import Client
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message, ChatPrivileges
-from pyrogram.errors import ChannelBanned, ChannelInvalid, ChannelPrivate, ChatIdInvalid, ChatInvalid, RPCError, PeerIdInvalid
+from pyrogram.errors import ChannelBanned, ChannelInvalid, ChannelPrivate, ChatIdInvalid, ChatInvalid, RPCError, PeerIdInvalid, FloodWait
 from pyrogram.enums import MessageMediaType, ParseMode
 from telethon.tl.types import DocumentAttributeVideo
 from telethon import events, Button
@@ -390,10 +390,36 @@ class SmartTelegramBot:
                 targets.append((int(t), None))
         return targets if targets else [(int(target), None)]
 
-    def _build_all_privileges(self, is_channel: bool, full: bool = True) -> ChatPrivileges:
-        """Build ChatPrivileges with all permissions supported by the installed Pyrogram version"""
+    def parse_usernames(self, raw_text: str) -> List[str]:
+        """Extract valid Telegram usernames (without @) from text"""
+        tokens = [t.strip() for t in re.split(r'[,\s]+', raw_text or "") if t.strip()]
+        usernames = []
+        seen = set()
+        for token in tokens:
+            cleaned = re.sub(r'^(https?://)?(t\.me|telegram\.me)/', '', token, flags=re.IGNORECASE)
+            cleaned = cleaned.lstrip('@').strip().lower()
+            if re.match(r'^[a-z][a-z0-9_]{3,31}$', cleaned) and cleaned not in seen:
+                seen.add(cleaned)
+                usernames.append(cleaned)
+        return usernames
+
+    def get_saved_admins(self, user_id: int) -> List[str]:
+        """Return saved admin usernames only (filters out legacy numeric IDs)"""
+        raw_list = self.db.get_user_data(user_id, "admin_ids", []) or []
+        admins = []
+        seen = set()
+        for item in raw_list:
+            if isinstance(item, str):
+                cleaned = item.lstrip('@').strip().lower()
+                if re.match(r'^[a-z][a-z0-9_]{3,31}$', cleaned) and cleaned not in seen:
+                    seen.add(cleaned)
+                    admins.append(cleaned)
+        return admins
+
+    def _build_privilege_tiers(self, is_channel: bool) -> List[ChatPrivileges]:
+        """Build ordered ChatPrivileges tiers from maximum permissions down to safe fallbacks"""
         sig_params = set(inspect.signature(ChatPrivileges.__init__).parameters.keys())
-        desired = {
+        base = {
             "can_manage_chat": True,
             "can_change_info": True,
             "can_post_messages": True if is_channel else False,
@@ -405,79 +431,104 @@ class SmartTelegramBot:
             "can_promote_members": True,
             "can_manage_video_chats": True,
         }
-        if full:
-            desired.update({
-                "can_post_stories": True,
-                "can_edit_stories": True,
-                "can_delete_stories": True,
-                "can_manage_topics": False if is_channel else True,
-                "can_manage_direct_messages": True if is_channel else False,
-            })
-        kwargs = {k: v for k, v in desired.items() if k in sig_params}
-        return ChatPrivileges(**kwargs)
+        stories = {
+            "can_post_stories": True,
+            "can_edit_stories": True,
+            "can_delete_stories": True,
+        }
+        extra_topics = {"can_manage_topics": True} if not is_channel else {}
+        extra_dm = {"can_manage_direct_messages": True} if is_channel else {}
+        extra_tags = {"can_manage_tags": True} if not is_channel else {}
 
-    async def _resolve_admin_target(self, client_to_use: Any, admin_id: Union[int, str], dialogs_loaded: List[bool]) -> Optional[Union[int, str]]:
-        """Resolve an admin user ID or username into a peer usable by client_to_use"""
-        # 1. Direct resolve
-        try:
-            await client_to_use.resolve_peer(admin_id)
-            return admin_id
-        except Exception:
-            pass
+        tier_dicts = [
+            {**base, **stories, **extra_topics, **extra_dm, **extra_tags},
+            {**base, **stories, **extra_topics, **extra_dm},
+            {**base, **stories, **extra_topics},
+            {**base, **stories},
+            {**base},
+            {k: v for k, v in base.items() if k != "can_manage_video_chats"},
+        ]
 
-        # 2. If numeric ID, try discovering username via main bot (app) or Telethon (gf)
-        if isinstance(admin_id, int):
+        tiers: List[ChatPrivileges] = []
+        seen_keys = set()
+        for td in tier_dicts:
+            filtered = {k: v for k, v in td.items() if k in sig_params}
+            key = tuple(sorted(filtered.items()))
+            if key not in seen_keys:
+                seen_keys.add(key)
+                tiers.append(ChatPrivileges(**filtered))
+        return tiers
+
+    async def _safe_add_member(self, client: Any, chat_id: int, target: Union[int, str]):
+        """Add member with FloodWait retry"""
+        for _ in range(3):
             try:
-                user_obj = await app.get_users(admin_id)
-                if user_obj and getattr(user_obj, "username", None):
-                    try:
-                        await client_to_use.resolve_peer(user_obj.username)
-                        return user_obj.username
-                    except Exception:
-                        pass
-            except Exception:
-                pass
+                await client.add_chat_members(chat_id, target)
+                await asyncio.sleep(1.2)
+                return True
+            except FloodWait as fw:
+                await asyncio.sleep(fw.value + 1)
+            except Exception as e:
+                err_up = str(e).upper()
+                if "ALREADY" in err_up:
+                    return True
+                print(f"Add member note ({target} -> {chat_id}): {e}")
+                return False
+        return False
 
-            if gf:
+    async def _promote_with_all_rights(self, client: Any, chat_id: int, target: Union[int, str], is_channel: bool) -> Tuple[bool, Optional[str]]:
+        """Promote a user/bot with all permissions, retrying on FloodWait without downgrading rights"""
+        tiers = self._build_privilege_tiers(is_channel)
+
+        if not is_channel:
+            await self._safe_add_member(client, chat_id, target)
+
+        added_after_missing = False
+        last_err = None
+
+        for privs in tiers:
+            attempts = 0
+            while attempts < 3:
+                attempts += 1
                 try:
-                    ent = await gf.get_entity(admin_id)
-                    if ent and getattr(ent, "username", None):
-                        try:
-                            await client_to_use.resolve_peer(ent.username)
-                            return ent.username
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
+                    await client.promote_chat_member(chat_id, target, privileges=privs)
+                    return True, None
+                except FloodWait as fw:
+                    await asyncio.sleep(fw.value + 1)
+                except Exception as e:
+                    last_err = str(e)
+                    err_up = last_err.upper()
+                    if "USER_NOT_PARTICIPANT" in err_up and not added_after_missing:
+                        added_after_missing = True
+                        await self._safe_add_member(client, chat_id, target)
+                        continue
+                    if any(code in err_up for code in (
+                        "USER_PRIVACY_RESTRICTED",
+                        "USER_NOT_MUTUAL_CONTACT",
+                        "USERNAME_NOT_OCCUPIED",
+                        "USERNAME_INVALID",
+                        "CHAT_ADMIN_REQUIRED",
+                        "USER_CHANNELS_TOO_MUCH",
+                        "PEER_ID_INVALID",
+                        "USER_ID_INVALID",
+                    )):
+                        return False, last_err
+                    # Likely a single unsupported right flag in this tier -> try next tier
+                    break
 
-            # 3. Warm up userbot peer cache from dialogs once, then retry numeric ID
-            if not dialogs_loaded[0]:
-                dialogs_loaded[0] = True
-                try:
-                    async for _ in client_to_use.get_dialogs(limit=300):
-                        pass
-                except Exception as d_err:
-                    print(f"Dialog warmup warning: {d_err}")
-
-            try:
-                await client_to_use.resolve_peer(admin_id)
-                return admin_id
-            except Exception:
-                pass
-
-        return None
+        return False, last_err
 
     async def _promote_custom_admins(self, sender: int, chat_ids: List[int], client_to_use: Any = None, force_type: Optional[str] = None, notify_errors: bool = True) -> List[str]:
-        """Add and promote all saved custom admins with full permissions across target chats"""
-        admin_ids = self.db.get_user_data(sender, "admin_ids", [])
-        if not admin_ids or not chat_ids:
+        """Add and promote all saved custom admin usernames with full permissions across target chats"""
+        admin_usernames = self.get_saved_admins(sender)
+        if not admin_usernames or not chat_ids:
             return []
 
         pending_pairs = [
-            (cid, aid)
+            (cid, uname)
             for cid in chat_ids
-            for aid in admin_ids
-            if (sender, cid, str(aid)) not in self.promoted_admins_cache
+            for uname in admin_usernames
+            if (sender, cid, uname) not in self.promoted_admins_cache
         ]
         if not pending_pairs:
             return []
@@ -497,107 +548,95 @@ class SmartTelegramBot:
                 except Exception as e:
                     print(f"Temp client start error for admin promotion: {e}")
 
+        if not active_client:
+            return []
+
         errors: List[str] = []
-        dialogs_loaded = [False]
-        me_id = None
-        me_username = None
+        me_username = ""
+        resolved_targets: Dict[str, Union[int, str]] = {}
+        resolve_errors: Dict[str, str] = {}
 
         try:
-            if active_client:
-                try:
-                    me = await active_client.get_me()
-                    me_id = me.id
-                    me_username = (me.username or "").lower()
-                except Exception:
-                    pass
+            try:
+                me = await active_client.get_me()
+                me_username = (me.username or "").lower()
+            except Exception:
+                pass
+
+            # Resolve each username ONCE before looping over channels to prevent ResolveUsername FloodWaits
+            unique_needed = list({uname for _, uname in pending_pairs if uname != me_username})
+            for uname in unique_needed:
+                resolved_ok = False
+                for _ in range(3):
+                    try:
+                        user_obj = await active_client.get_users(uname)
+                        resolved_targets[uname] = user_obj.id
+                        resolved_ok = True
+                        break
+                    except FloodWait as fw:
+                        await asyncio.sleep(fw.value + 1)
+                    except Exception as e:
+                        resolve_errors[uname] = str(e)
+                        break
+                if resolved_ok:
+                    await asyncio.sleep(0.5)
 
             for cid in chat_ids:
                 chat_admins_needed = [
-                    aid for aid in admin_ids
-                    if (sender, cid, str(aid)) not in self.promoted_admins_cache
+                    uname for uname in admin_usernames
+                    if (sender, cid, uname) not in self.promoted_admins_cache
                 ]
                 if not chat_admins_needed:
                     continue
 
-                # Determine whether chat is a broadcast channel or group
                 if force_type in ('C', 'G'):
                     is_channel = (force_type == 'C')
                 else:
                     is_channel = True
                     try:
-                        chat_obj = await (active_client or app).get_chat(cid)
-                        chat_type_str = str(getattr(chat_obj, "type", "")).upper()
-                        is_channel = "CHANNEL" in chat_type_str
+                        chat_obj = await active_client.get_chat(cid)
+                        is_channel = "CHANNEL" in str(getattr(chat_obj, "type", "")).upper()
                     except Exception:
                         pass
 
-                full_privs = self._build_all_privileges(is_channel, full=True)
-                std_privs = self._build_all_privileges(is_channel, full=False)
-
-                for admin_id in chat_admins_needed:
-                    # Skip if the admin is the userbot account itself (already creator)
-                    if (isinstance(admin_id, int) and me_id and admin_id == me_id) or (
-                        isinstance(admin_id, str) and me_username and admin_id.lower() == me_username
-                    ):
-                        self.promoted_admins_cache.add((sender, cid, str(admin_id)))
+                for uname in chat_admins_needed:
+                    if uname == me_username:
+                        self.promoted_admins_cache.add((sender, cid, uname))
                         continue
 
-                    promoted = False
-                    last_err = None
+                    if uname not in resolved_targets:
+                        err = resolve_errors.get(uname, "Username not found")
+                        errors.append(f"`@{uname}` in `{cid}`: {err}")
+                        self.promoted_admins_cache.add((sender, cid, uname))
+                        continue
 
-                    if active_client:
-                        resolved_target = await self._resolve_admin_target(active_client, admin_id, dialogs_loaded)
-                        if resolved_target is not None:
-                            # Step A: Try adding to chat first (ignore if already member or privacy blocked)
-                            try:
-                                await active_client.add_chat_members(cid, resolved_target)
-                                await asyncio.sleep(1)
-                            except Exception as add_e:
-                                print(f"Add admin {admin_id} note in {cid}: {add_e}")
+                    target = resolved_targets[uname]
+                    promoted, last_err = await self._promote_with_all_rights(active_client, cid, target, is_channel)
 
-                            # Step B: Promote with ALL permissions (full -> standard fallback)
-                            try:
-                                await active_client.promote_chat_member(cid, resolved_target, privileges=full_privs)
-                                promoted = True
-                            except Exception as e1:
-                                print(f"Full privilege promote failed for {admin_id} in {cid}, retrying standard: {e1}")
-                                try:
-                                    await active_client.promote_chat_member(cid, resolved_target, privileges=std_privs)
-                                    promoted = True
-                                except Exception as e2:
-                                    last_err = e2
-                                    print(f"Standard promote failed for {admin_id} in {cid}: {e2}")
-                        else:
-                            last_err = "PeerIdInvalid (Userbot hasn't interacted with this numeric ID; use @username or message them once from your logged-in account)"
-
-                    # Step C: Fallback via main bot (app) in case app knows the peer
-                    if not promoted:
-                        try:
-                            await app.promote_chat_member(cid, admin_id, privileges=full_privs)
-                            promoted = True
-                        except Exception:
-                            try:
-                                await app.promote_chat_member(cid, admin_id, privileges=std_privs)
-                                promoted = True
-                            except Exception as bot_e:
-                                if not last_err:
-                                    last_err = bot_e
-
-                    # Mark attempted so batch forwarding doesn't retry on every single message
-                    self.promoted_admins_cache.add((sender, cid, str(admin_id)))
-
-                    if not promoted:
-                        err_msg = f"`{admin_id}` in `{cid}`: {last_err}"
-                        errors.append(err_msg)
-                        print(f"Failed to promote admin {err_msg}")
+                    if promoted:
+                        self.promoted_admins_cache.add((sender, cid, uname))
+                        await asyncio.sleep(1.2)
+                    else:
+                        err_up = (last_err or "").upper()
+                        # Only cache permanent failures so transient issues retry on next run
+                        if any(code in err_up for code in (
+                            "USER_PRIVACY_RESTRICTED",
+                            "USER_NOT_MUTUAL_CONTACT",
+                            "USERNAME_NOT_OCCUPIED",
+                            "USERNAME_INVALID",
+                            "CHAT_ADMIN_REQUIRED",
+                            "USER_CHANNELS_TOO_MUCH",
+                        )):
+                            self.promoted_admins_cache.add((sender, cid, uname))
+                        errors.append(f"`@{uname}` in `{cid}`: {last_err}")
+                        print(f"Failed to promote @{uname} in {cid}: {last_err}")
 
             if errors and notify_errors:
                 try:
                     err_text = "\n".join(f"• {e}" for e in errors[:10])
                     await app.send_message(
                         sender,
-                        f"⚠️ **Some admins could not be promoted:**\n{err_text}\n\n"
-                        "*(Tip: If using numeric User ID, send `@username` in Set Admins or send 1 message to that user from your logged-in account, and ensure their Telegram privacy allows adding to channels/groups.)*"
+                        f"⚠️ **Failed to promote:**\n{err_text}"
                     )
                 except Exception:
                     pass
@@ -618,7 +657,7 @@ class SmartTelegramBot:
                 if user_client:
                     try:
                         # THE MASTER TRICK: Tag the bot to force Telegram to send a push update
-                        temp_msg = await user_client.send_message(cid, f"Waking up @{bot_username} ...")
+                        temp_msg = await user_client.send_message(cid, f"@{bot_username}")
                         # Sleep heavily to allow Telegram to process the mention
                         await asyncio.sleep(4) 
                         try:
@@ -700,49 +739,48 @@ class SmartTelegramBot:
             base_title = source_title.strip() if source_title else "Channel"
             
             status_msg = await app.send_message(
-                sender, 
-                f"⚙️ **Auto-Creating {count} {'Groups' if type_char == 'G' else 'Channels'}** for `{base_title}`...\n*(Please wait, resolving Peer ID to prevent errors)*"
+                sender,
+                f"⚙️ Creating {count} {'group(s)' if type_char == 'G' else 'channel(s)'}..."
             )
             
             # Resolve bot peer in userbot first so adding/promoting never fails
+            bot_target: Union[int, str] = bot_username
             try:
-                await client_to_use.resolve_peer(bot_username)
+                bot_user = await client_to_use.get_users(bot_username)
+                bot_target = bot_user.id
             except Exception:
-                pass
+                try:
+                    await client_to_use.resolve_peer(bot_username)
+                except Exception:
+                    pass
             
             for i in range(1, count + 1):
                 new_title = f"{base_title} Copy {i}"
-                if type_char == 'C':
-                    chat = await client_to_use.create_channel(new_title, f"Auto copied from {base_title}")
-                else:
-                    chat = await client_to_use.create_supergroup(new_title, f"Auto copied from {base_title}")
+                chat = None
+                for _ in range(3):
+                    try:
+                        if type_char == 'C':
+                            chat = await client_to_use.create_channel(new_title, f"Auto copied from {base_title}")
+                        else:
+                            chat = await client_to_use.create_supergroup(new_title, f"Auto copied from {base_title}")
+                        break
+                    except FloodWait as fw:
+                        await asyncio.sleep(fw.value + 1)
+                if not chat:
+                    continue
                     
                 new_chat_id = chat.id
                 created_targets.append((new_chat_id, None))
+                await asyncio.sleep(1.5)
                 
-                # Add bot and make admin with ALL permissions
-                try:
-                    await client_to_use.add_chat_members(new_chat_id, bot_username)
-                    await asyncio.sleep(1) # Small delay for Telegram server sync
-                    await client_to_use.promote_chat_member(
-                        new_chat_id,
-                        bot_username,
-                        privileges=self._build_all_privileges(type_char == 'C', full=True)
-                    )
-                except Exception as e:
-                    print(f"Full privilege promote failed in {new_chat_id}, trying standard privileges: {e}")
-                    try:
-                        await client_to_use.promote_chat_member(
-                            new_chat_id,
-                            bot_username,
-                            privileges=self._build_all_privileges(type_char == 'C', full=False)
-                        )
-                    except Exception as e2:
-                        print(f"Fallback promote also failed in {new_chat_id}: {e2}")
+                # Add bot and promote with ALL permissions
+                ok_bot, bot_err = await self._promote_with_all_rights(client_to_use, new_chat_id, bot_target, type_char == 'C')
+                if not ok_bot:
+                    print(f"Bot promote failed in {new_chat_id}: {bot_err}")
                 
                 # Sync Peer ID with Main Bot (app) & Telethon (gf) using the PING trick
                 try:
-                    init_msg = await client_to_use.send_message(new_chat_id, f"Wake up @{bot_username}! (Resolving Peer ID...)")
+                    init_msg = await client_to_use.send_message(new_chat_id, f"@{bot_username}")
                     await asyncio.sleep(3)  # VERY IMPORTANT: Wait for Pyrogram to catch the update
                     
                     try: 
@@ -779,8 +817,7 @@ class SmartTelegramBot:
                 }
                 self.db.save_user_data(sender, "auto_channels", auto_channels_db)
                 
-                ids_str = ", ".join(chat_ids_str_list)
-                await status_msg.edit(f"✅ **Auto-Created & Peer ID Cached:**\n`{ids_str}`\n\nForwarding started...")
+                await status_msg.edit(f"✅ Created ({len(created_targets)}). Forwarding...")
                 await asyncio.sleep(2)
                 await status_msg.delete()
                 return created_targets
@@ -788,7 +825,7 @@ class SmartTelegramBot:
         except Exception as e:
             print(f"Auto create error: {e}")
             if status_msg:
-                try: await status_msg.edit(f"❌ **Auto-Create Failed:** {e}\nSending files to DM instead.")
+                try: await status_msg.edit(f"❌ Auto-Create Failed: {e}")
                 except: pass
         finally:
             if temp_client and temp_client.is_connected:
@@ -1395,7 +1432,7 @@ class SmartTelegramBot:
             [Button.inline("Session Login", b'addsession'), Button.inline("Logout", b'logout')],
             [Button.inline("Set Thumbnail", b'setthumb'), Button.inline("Remove Thumbnail", b'remthumb')],
             [Button.inline("PDF Watermark", b'pdfwt'), Button.inline("Video Watermark", b'watermark')],
-            [Button.inline("Upload Method", b'uploadmethod'), Button.inline("Set Admins", b'setadmins')],
+            [Button.inline("Upload Method", b'uploadmethod'), Button.inline("Admins", b'admins_menu')],
             [Button.url("Report Issues", "https://t.me/team_spy_pro")]
         ]
         
@@ -1451,16 +1488,29 @@ async def callback_query_handler(event):
         telegram_bot.user_sessions[user_id] = 'setchat'
         await event.respond("💬 **Set Target Chat**\n\nSend the chat ID (or comma-separated IDs) where files should be sent:")
 
-    elif data == b'setadmins':
-        current_admins = telegram_bot.db.get_user_data(user_id, "admin_ids", [])
-        current_str = ", ".join(str(a) for a in current_admins) if current_admins else "None"
-        telegram_bot.user_sessions[user_id] = 'setadmins'
-        await event.respond(
-            f"👑 **Set Admins (Current: `{current_str}`)**\n\n"
-            "Send the user ID(s) or @username(s) separated by comma or space to add as admin with all permissions in all target/auto-created channels & groups.\n"
-            "Example: `123456789, @username`\n\n"
-            "*(Send `clear` to remove all saved admins)*:"
+    elif data in (b'admins_menu', b'setadmins'):
+        current_admins = telegram_bot.get_saved_admins(user_id)
+        admins_str = ", ".join(f"`@{u}`" for u in current_admins) if current_admins else "None"
+        buttons = [
+            [Button.inline("Add Admins", b'add_admins'), Button.inline("Remove Admins", b'remove_admins')]
+        ]
+        await event.edit(
+            f"👑 **Admins:** {admins_str}\n\nYou can add or remove admins from here.",
+            buttons=buttons
         )
+
+    elif data == b'add_admins':
+        telegram_bot.user_sessions[user_id] = 'add_admins'
+        await event.respond("Send `@username`(s) separated by space or comma to add:")
+
+    elif data == b'remove_admins':
+        current_admins = telegram_bot.get_saved_admins(user_id)
+        if not current_admins:
+            await event.respond("❌ No admins added yet.")
+        else:
+            admins_str = ", ".join(f"`@{u}`" for u in current_admins)
+            telegram_bot.user_sessions[user_id] = 'remove_admins'
+            await event.respond(f"👑 **Admins:** {admins_str}\n\nSend `@username`(s) to remove (or send `all`):")
 
     # Upload method selection
     elif data == b'uploadmethod':
@@ -1595,9 +1645,10 @@ async def user_input_handler(event):
     
     if user_id in telegram_bot.user_sessions:
         session_type = telegram_bot.user_sessions[user_id]
+        raw_text = (event.text or "").strip()
         
         if session_type == 'default_settings':
-            match = re.match(r"^(\d+)([GCgc])$", event.text.strip())
+            match = re.match(r"^(\d+)([GCgc])$", raw_text)
             if not match:
                 await event.respond("❌ **Invalid format!**\n\nUse something like `2G` or `2C`.")
             else:
@@ -1621,52 +1672,64 @@ async def user_input_handler(event):
                     )
 
         elif session_type == 'setchat':
-            chat_id = event.text.strip()
+            chat_id = raw_text
             telegram_bot.user_chat_ids[user_id] = chat_id
             telegram_bot.db.save_user_data(user_id, "manual_chat_id", chat_id)
             await event.respond(f"✅ Target chat manually set to:\n`{chat_id}`\n\n*(Auto-create disabled. Use Reset All or Default settings to re-enable auto-create)*")
 
-        elif session_type == 'setadmins':
-            raw_text = event.text.strip()
-            # Clear promoted cache for this user so updated admin list applies to existing channels too
+        elif session_type == 'add_admins':
+            new_admins = telegram_bot.parse_usernames(raw_text)
+            if not new_admins:
+                await event.respond("❌ Send valid `@username`(s) only.")
+            else:
+                existing = telegram_bot.get_saved_admins(user_id)
+                added = [u for u in new_admins if u not in existing]
+                updated = existing + added
+                telegram_bot.db.save_user_data(user_id, "admin_ids", updated)
+                telegram_bot.promoted_admins_cache = {
+                    item for item in telegram_bot.promoted_admins_cache if item[0] != user_id
+                }
+                all_str = ", ".join(f"`@{u}`" for u in updated)
+                if added:
+                    added_str = ", ".join(f"`@{u}`" for u in added)
+                    await event.respond(f"✅ Added: {added_str}\n👑 **Admins:** {all_str}")
+                else:
+                    await event.respond(f"ℹ️ Already in admins list.\n👑 **Admins:** {all_str}")
+
+        elif session_type == 'remove_admins':
             telegram_bot.promoted_admins_cache = {
                 item for item in telegram_bot.promoted_admins_cache if item[0] != user_id
             }
-            if raw_text.lower() == 'clear':
+            if raw_text.lower() == 'all':
                 telegram_bot.db.save_user_data(user_id, "admin_ids", [])
-                await event.respond("✅ All saved admins cleared!")
+                await event.respond("✅ All admins removed.")
             else:
-                tokens = [t.strip() for t in re.split(r'[,\s]+', raw_text) if t.strip()]
-                admin_list = []
-                for token in tokens:
-                    if token.isdigit():
-                        admin_list.append(int(token))
-                    else:
-                        admin_list.append(token.lstrip('@'))
-                if admin_list:
-                    telegram_bot.db.save_user_data(user_id, "admin_ids", admin_list)
-                    saved_str = ", ".join(str(a) for a in admin_list)
-                    await event.respond(
-                        f"✅ Admins saved:\n`{saved_str}`\n\n"
-                        "They will be added and promoted with all permissions in all target & auto-created channels/groups."
-                    )
+                to_remove = set(telegram_bot.parse_usernames(raw_text))
+                existing = telegram_bot.get_saved_admins(user_id)
+                removed = [u for u in existing if u in to_remove]
+                remaining = [u for u in existing if u not in to_remove]
+                if not removed:
+                    await event.respond("❌ Username not found in admins list.")
                 else:
-                    await event.respond("❌ Invalid input! Send valid user ID(s) or @username(s).")
+                    telegram_bot.db.save_user_data(user_id, "admin_ids", remaining)
+                    rem_str = ", ".join(f"`@{u}`" for u in removed)
+                    left_str = ", ".join(f"`@{u}`" for u in remaining) if remaining else "None"
+                    await event.respond(f"✅ Removed: {rem_str}\n👑 **Admins:** {left_str}")
                 
         elif session_type == 'setrename':
-            rename_tag = event.text.strip()
+            rename_tag = raw_text
             telegram_bot.user_rename_prefs[str(user_id)] = rename_tag
             telegram_bot.db.save_user_data(user_id, "rename_tag", rename_tag)
             await event.respond(f"✅ Rename tag set to: **{rename_tag}**")
         
         elif session_type == 'setcaption':
-            custom_caption = event.text.strip()
+            custom_caption = raw_text
             telegram_bot.user_caption_prefs[str(user_id)] = custom_caption
             telegram_bot.db.save_user_data(user_id, "custom_caption", custom_caption)
             await event.respond(f"✅ Custom caption set to:\n\n**{custom_caption}**")
 
         elif session_type == 'setreplacement':
-            match = re.match(r"'(.+)' '(.+)'", event.text)
+            match = re.match(r"'(.+)' '(.+)'", raw_text)
             if not match:
                 await event.respond("❌ **Invalid format!**\n\nUse: `'OLD_WORD' 'NEW_WORD'`")
             else:
@@ -1682,12 +1745,12 @@ async def user_input_handler(event):
                     await event.respond(f"✅ Replacement saved:\n**'{old_word}' → '{new_word}'**")
 
         elif session_type == 'addsession':
-            session_string = event.text.strip()
+            session_string = raw_text
             await odb.set_session(user_id, session_string)
             await event.respond("✅ Session string added successfully!")
                 
         elif session_type == 'deleteword':
-            words_to_delete = event.text.split()
+            words_to_delete = raw_text.split()
             delete_words = set(telegram_bot.db.get_user_data(user_id, "delete_words", []))
             delete_words.update(words_to_delete)
             telegram_bot.db.save_user_data(user_id, "delete_words", list(delete_words))
